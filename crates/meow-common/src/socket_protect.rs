@@ -908,6 +908,9 @@ pub fn routing_mark_pinned() -> bool {
 /// is `SocketAddr`, not `ToSocketAddrs`). That split exists to prevent
 /// silent regressions back into the system resolver; see the module docs
 /// for the loop-routing failure mode.
+#[cfg(target_os = "android")]
+tokio::task_local! { pub static MINCLASH_DNS_TCP: (); }
+
 pub async fn connect_tcp(addr: SocketAddr) -> io::Result<TcpStream> {
     // Snapshot the outbound keepalive policy before the socket is built —
     // one read per dial, then one application on the connected stream so
