@@ -903,7 +903,10 @@ impl ProxyAdapter for DirectAdapter {
             return Err(reason.tcp_error(metadata));
         }
         let stream = meow_common::connect_tcp_candidates(dests, |dest| async move {
-            apply_connect_timeout(meow_common::connect_tcp(dest), self.connect_timeout, dest)
+            let dial = meow_common::connect_tcp(dest);
+            #[cfg(target_os = "android")]
+            let dial = meow_common::android_direct::connect(dest, dial);
+            apply_connect_timeout(dial, self.connect_timeout, dest)
                 .await
                 .map_err(|error| error.into_io_error("direct candidate"))
         })

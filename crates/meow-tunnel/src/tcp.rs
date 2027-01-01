@@ -625,6 +625,13 @@ async fn route_inbound_tcp_scoped<C>(
             let started = std::time::Instant::now();
             let (dial, pick) = meow_proxy::group::watch_dial_pick(with_dial_timeout(
                 proxy.name(),
+                #[cfg(target_os = "android")]
+                meow_common::android_direct::DIRECT.scope(
+                    matches!(metadata.conn_type, meow_common::ConnType::Tun)
+                        && matches!(proxy.adapter_type(), meow_common::AdapterType::Direct),
+                    proxy.dial_tcp(&metadata),
+                ),
+                #[cfg(not(target_os = "android"))]
                 proxy.dial_tcp(&metadata),
             ))
             .await;

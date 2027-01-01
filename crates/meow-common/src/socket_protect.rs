@@ -965,7 +965,18 @@ where
 {
     use futures::{stream::FuturesUnordered, StreamExt};
     use tokio::time::{sleep_until, timeout_at, Duration, Instant};
-    const STAGGER: Duration = Duration::from_millis(250);
+    let stagger = Duration::from_millis(250);
+    #[cfg(target_os = "android")]
+    let direct_dual = crate::android_direct::active()
+        && addrs.iter().any(|a| a.ip().to_canonical().is_ipv4())
+        && addrs.iter().any(|a| a.ip().to_canonical().is_ipv6());
+    #[cfg(target_os = "android")]
+    let stagger = if direct_dual
+    {
+        Duration::from_millis(100)
+    } else {
+        stagger
+    };
     const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
     // `to_canonical` so an IPv4-mapped candidate races with the family the
     // `ip-version` filter classified it into, not the v6 literal family.
@@ -990,6 +1001,10 @@ where
     // the caller budget. Atomic storage keeps the enclosing future Send.
     let all_started = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut pending = FuturesUnordered::new();
+    #[cfg(target_os = "android")]
+    let mut recovery = crate::android_direct::Recovery::default();
+    // A recovered endpoint may start once beyond the two-way limit.
+    let mut extra = false;
     let mut next = Instant::now();
     let mut last_err = None;
     loop {
@@ -997,7 +1012,8 @@ where
         if now >= deadline {
             return Err(last_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into()));
         }
-        if pending.is_empty() || (pending.len() < 2 && now >= next) {
+        let extra_now = std::mem::take(&mut extra);
+        if extra_now || pending.is_empty() || (pending.len() < 2 && now >= next) {
             let waves = (pending.len() + ordered.len()).div_ceil(2).max(1);
             let window = (deadline - now).div_f64(waves as f64).min(ATTEMPT_TIMEOUT);
             if let Some(addr) = ordered.pop_front() {
@@ -1007,7 +1023,7 @@ where
                 let all_started = Arc::clone(&all_started);
                 pending.push(async move {
                     tokio::pin!(attempt);
-                    match timeout_at(attempt_deadline, &mut attempt).await {
+                    let result = match timeout_at(attempt_deadline, &mut attempt).await {
                         Ok(result) => result,
                         Err(_) if all_started.load(std::sync::atomic::Ordering::Relaxed) => {
                             // Keep the original connect future; never restart a socket.
@@ -1017,12 +1033,13 @@ where
                             io::ErrorKind::TimedOut,
                             "TCP candidate timed out",
                         )),
-                    }
+                    };
+                    (addr, result)
                 });
                 // Compress staggering for a nearly exhausted caller budget;
                 // reserve time for the remaining addresses rather than sleeping
                 // through their entire opportunity.
-                next = now + STAGGER.min((deadline - now).div_f64((ordered.len() + 1) as f64));
+                next = now + stagger.min((deadline - now).div_f64((ordered.len() + 1) as f64));
             } else if pending.is_empty() {
                 return Err(last_err.unwrap_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidInput, "no TCP candidate addresses")
@@ -1032,13 +1049,36 @@ where
         tokio::select! {
             () = sleep_until(deadline) => return Err(last_err.unwrap_or_else(|| io::ErrorKind::TimedOut.into())),
             result = pending.next(), if !pending.is_empty() => {
-                match result.expect("pending candidate") {
-                    Ok(stream) => return Ok(stream),
-                    Err(error) => last_err = crate::MeowError::prefer_errno_io(last_err, error),
+                let (_addr, result) = result.expect("pending candidate");
+                match result {
+                    Ok(stream) => {
+                        #[cfg(target_os = "android")]
+                        crate::android_direct::connected(_addr);
+                        return Ok(stream);
+                    }
+                    Err(error) => {
+                        #[cfg(target_os = "android")]
+                        if direct_dual && (!ordered.is_empty() || !pending.is_empty()) {
+                            recovery.failed(_addr, &error);
+                        }
+                        last_err = crate::MeowError::prefer_errno_io(last_err, error);
+                    }
                 }
                 next = Instant::now();
             }
             () = sleep_until(next), if pending.len() < 2 && !ordered.is_empty() => {}
+            addr = async {
+                #[cfg(target_os = "android")]
+                { return recovery.next().await; }
+                #[cfg(not(target_os = "android"))]
+                std::future::pending::<SocketAddr>().await
+            }, if !pending.is_empty() => {
+                // Another dial to this exact endpoint just succeeded. Retry it
+                // first even while two other candidates are still pending.
+                ordered.push_front(addr);
+                extra = true;
+                next = Instant::now();
+            }
         }
     }
 }
