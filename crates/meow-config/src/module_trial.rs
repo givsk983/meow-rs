@@ -1,4 +1,4 @@
-use crate::raw::{RawAutoRoute, RawConfig, RawDns, RawTun};
+use crate::raw::{RawAutoRoute, RawConfig, RawDns, RawNspValue, RawTun};
 use meow_common::{OutboundTcpKeepalive, minclash_instance};
 use std::time::Duration;
 
@@ -44,6 +44,29 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         anyhow::bail!("MinClash Rust trial uses only the module's local Unix controller and TUN listener");
     }
 
+    // The App writes every profile itself. Surge modules, scripts and MITM
+    // rewrite traffic outside its rule view, and core-side subscriptions fetch
+    // profiles the App never checked.
+    if config.module.as_ref().is_some_and(|entries| !entries.is_empty())
+        || config.script.is_some()
+        || config.mitm.is_some()
+        || config.subscriptions.as_ref().is_some_and(|subs| !subs.is_empty())
+    {
+        anyhow::bail!("MinClash Rust trial does not run module, script, mitm or subscriptions");
+    }
+    for proxy in config.proxies.iter().flatten() {
+        if proxy.get("type").and_then(|v| v.as_str()) != Some("tailscale") {
+            continue;
+        }
+        let on = |key: &str| proxy.get(key).and_then(|v| v.as_bool()) == Some(true);
+        let routes = proxy.get("advertise-routes")
+            .is_some_and(|v| v.as_array().is_none_or(|routes| !routes.is_empty()));
+        if on("inbound") || on("advertise-exit-node") || routes {
+            // Inbound tailnet traffic would reach the phone without passing the TUN rules.
+            anyhow::bail!("MinClash Rust trial uses tailscale only as an outbound node");
+        }
+    }
+
     let rules = config.rules.iter().flatten()
         .chain(config.sub_rules.iter().flat_map(|rules| rules.values().flatten()));
     for rule in rules {
@@ -75,6 +98,12 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         if has_endpoint(&dns.listen) {
             anyhow::bail!("MinClash Rust trial supports DNS through TUN only");
         }
+        if dns.enable == Some(false) {
+            // The resolver would fall back to Android's system resolver, which
+            // queries through the TUN it is serving.
+            anyhow::bail!("MinClash Rust trial needs the core DNS enabled");
+        }
+        drop_system_upstreams(dns);
         // The App can omit upstreams. Preserve Mihomo's defaults in that case.
         dns.nameserver.get_or_insert_with(|| vec!["https://doh.pub/dns-query".into(), "tls://223.5.5.5:853".into()]);
         dns.default_nameserver.get_or_insert_with(|| ["114.114.114.114", "223.5.5.5", "8.8.8.8", "1.0.0.1"]
@@ -113,6 +142,47 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         }))?);
     }
     Ok(())
+}
+
+/// Android has no resolv.conf for `system` to read, so such an upstream never
+/// answers. Drop it and let an emptied list fall back to the module defaults.
+fn drop_system_upstreams(dns: &mut RawDns) {
+    let is_system = |url: &str| {
+        meow_dns::NameServerEntry::parse(url)
+            .is_ok_and(|entry| matches!(entry.url, meow_dns::NameServerUrl::System))
+    };
+    let mut dropped = false;
+    for list in [&mut dns.default_nameserver, &mut dns.nameserver, &mut dns.fallback,
+        &mut dns.proxy_server_nameserver, &mut dns.direct_nameserver]
+    {
+        if let Some(urls) = list.as_mut() {
+            let before = urls.len();
+            urls.retain(|url| !is_system(url));
+            dropped |= urls.len() != before;
+            if urls.is_empty() && before != 0 {
+                *list = None;
+            }
+        }
+    }
+    for policy in [&mut dns.nameserver_policy, &mut dns.proxy_server_nameserver_policy] {
+        let Some(map) = policy.as_mut() else { continue };
+        map.retain(|_, value| {
+            let keep = match value {
+                RawNspValue::One(url) => !is_system(url),
+                RawNspValue::Many(urls) => {
+                    let before = urls.len();
+                    urls.retain(|url| !is_system(url));
+                    dropped |= urls.len() != before;
+                    !urls.is_empty() || before == 0
+                }
+            };
+            dropped |= !keep;
+            keep
+        });
+    }
+    if dropped {
+        tracing::warn!("dns: dropped `system` upstreams; Android has no system resolver list for the module");
+    }
 }
 
 fn validate_tun(tun: &RawTun) -> anyhow::Result<()> {
@@ -162,4 +232,45 @@ pub(super) fn tun_for_supervisor(tun: &RawTun) -> anyhow::Result<RawTun> {
     }
     managed.extra.clear();
     Ok(managed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(yaml: &str) -> RawConfig {
+        crate::parse_raw_yaml(yaml).expect("test profile parses")
+    }
+
+    #[test]
+    fn rejects_core_side_modules_and_subscriptions() {
+        for extra in [
+            "module:\n  - https://example.com/a.sgmodule\n",
+            "subscriptions:\n  - name: feed\n    url: https://example.com/feed.yaml\n",
+            "proxies:\n  - {name: ts, type: tailscale, inbound: true}\n",
+            "proxies:\n  - {name: ts, type: tailscale, advertise-exit-node: true}\n",
+            "proxies:\n  - {name: ts, type: tailscale, advertise-routes: [10.0.0.0/8]}\n",
+        ] {
+            let mut config = raw(extra);
+            let err = prepare(&mut config).expect_err(extra);
+            assert!(!err.to_string().contains("TUN"), "{extra}: rejected before the TUN check: {err}");
+        }
+    }
+
+    #[test]
+    fn drops_system_upstreams_and_falls_back() {
+        let mut dns: RawDns = serde_json::from_value(serde_json::json!({
+            "enable": true,
+            "nameserver": ["system", "tls://1.1.1.1"],
+            "direct-nameserver": ["system://"],
+            "nameserver-policy": {"example.com": "system", "example.org": ["dhcp://system", "8.8.8.8"]},
+        }))
+        .unwrap();
+        drop_system_upstreams(&mut dns);
+        assert_eq!(dns.nameserver.as_deref(), Some(&["tls://1.1.1.1".to_owned()][..]));
+        assert!(dns.direct_nameserver.is_none());
+        let policy = dns.nameserver_policy.unwrap();
+        assert!(!policy.contains_key("example.com"));
+        assert!(matches!(policy.get("example.org"), Some(RawNspValue::Many(urls)) if urls == &["8.8.8.8"]));
+    }
 }
