@@ -221,6 +221,8 @@ impl Drop for FlowTable {
     reason = "the listener's UDP knobs, passed once"
 )]
 pub(super) async fn run_udp(
+    #[cfg(target_os = "android")]
+    feedback: std::sync::Weak<super::TunDevice>,
     tunnel: Tunnel,
     io: UdpIo,
     dns_hijack: bool,
@@ -531,6 +533,12 @@ pub(super) async fn run_udp(
         let task = tasks.spawn(flow_task(
             tunnel.clone(),
             FlowSpec {
+                #[cfg(target_os = "android")]
+                feedback: feedback.clone(),
+                #[cfg(target_os = "android")]
+                direct: Arc::clone(&uplink.direct),
+                #[cfg(target_os = "android")]
+                grant: Arc::clone(&uplink.grant),
                 rx,
                 reply_tx: reply_tx.clone(),
                 key,
@@ -566,6 +574,8 @@ pub(super) async fn run_udp(
 
 /// Per-flow state handed to the spawned flow task.
 struct FlowSpec {
+    #[cfg(target_os = "android")]
+    feedback: std::sync::Weak<super::TunDevice>,
     rx: mpsc::Receiver<Vec<u8>>,
     reply_tx: mpsc::Sender<ReplyMsg>,
     /// `(client source, packet destination)` — same layout as `FlowKey`.
@@ -654,6 +664,12 @@ fn reply_reader_exit(done: Option<Result<Result<(), String>, tokio::task::JoinEr
 /// not stamp).
 async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let FlowSpec {
+        #[cfg(target_os = "android")]
+        feedback,
+        #[cfg(target_os = "android")]
+        direct,
+        #[cfg(target_os = "android")]
+        grant,
         mut rx,
         reply_tx,
         key: (src, dst, uid),
@@ -901,6 +917,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                     debug!("tun UDP: dropping failed datagram, keeping socket: {e}");
                 }
                 Err(e) => {
+                    #[cfg(target_os = "android")]
+                    if uid.is_some() && conn.minclash_raw_udp() {
+                        super::android_feedback::report(&feedback, src, dst, &data, &e);
+                    }
                     break 'flow Err(format!("upstream write {dst_addr}: {e}"));
                 }
             }
@@ -938,6 +958,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                                 debug!("tun UDP: dropping failed datagram, keeping socket: {e}");
                             }
                             Err(e) => {
+                                #[cfg(target_os = "android")]
+                                if uid.is_some() && conn.minclash_raw_udp() {
+                                    super::android_feedback::report(&feedback, src, dst, &data, &e);
+                                }
                                 break Err(format!("upstream write {dst_addr}: {e}"));
                             }
                         }
@@ -1123,6 +1147,7 @@ mod tests {
             let (tx, incoming) = tokio::sync::mpsc::channel(4);
             let (replies, _rx) = tokio::sync::mpsc::channel(4);
             let task = tokio::spawn(super::run_udp(
+            #[cfg(target_os = "android")] std::sync::Weak::new(),
                 super::cleanup_tests::live_tunnel(),
                 super::UdpIo::Direct { incoming, replies },
                 false,
@@ -1207,6 +1232,7 @@ mod tests {
         let (tx, incoming) = tokio::sync::mpsc::channel(4);
         let (replies, _rx) = tokio::sync::mpsc::channel(4);
         let task = tokio::spawn(super::run_udp(
+            #[cfg(target_os = "android")] std::sync::Weak::new(),
             super::cleanup_tests::live_tunnel(),
             super::UdpIo::Direct { incoming, replies },
             false,
@@ -1260,6 +1286,9 @@ mod tests {
             let result = super::relay_flow(
                 &tunnel,
                 super::FlowSpec {
+            #[cfg(target_os = "android")] feedback: std::sync::Weak::new(),
+            #[cfg(target_os = "android")] direct: Default::default(),
+            #[cfg(target_os = "android")] grant: Default::default(),
                     rx,
                     reply_tx,
                     key: (
@@ -1466,6 +1495,9 @@ mod cleanup_tests {
         let (tx, rx) = mpsc::channel(1);
         let (reply_tx, _reply_rx) = mpsc::channel(1);
         let spec = FlowSpec {
+            #[cfg(target_os = "android")] feedback: std::sync::Weak::new(),
+            #[cfg(target_os = "android")] direct: Default::default(),
+            #[cfg(target_os = "android")] grant: Default::default(),
             rx,
             reply_tx,
             key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into(), None),
@@ -1540,6 +1572,7 @@ mod cleanup_tests {
         let (replies, _rx) = mpsc::channel(1);
         let gauge = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(run_udp(
+            #[cfg(target_os = "android")] std::sync::Weak::new(),
             tunnel,
             UdpIo::Direct { incoming, replies },
             false,
@@ -1590,6 +1623,7 @@ mod cleanup_tests {
         let (tx, incoming) = mpsc::channel(1);
         let (replies, mut rx) = mpsc::channel(1);
         let task = tokio::spawn(run_udp(
+            #[cfg(target_os = "android")] std::sync::Weak::new(),
             Tunnel::new(resolver),
             UdpIo::Direct { incoming, replies },
             true,
@@ -1745,6 +1779,7 @@ mod cleanup_tests {
         let (replies, _reply_rx) = mpsc::channel(1);
         let gauge = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(run_udp(
+            #[cfg(target_os = "android")] std::sync::Weak::new(),
             tunnel,
             UdpIo::Direct { incoming, replies },
             false,

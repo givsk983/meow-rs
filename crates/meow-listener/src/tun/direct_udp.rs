@@ -184,14 +184,14 @@ pub(super) fn build(
     true
 }
 
-fn sum16(data: &[u8], mut sum: u64) -> u64 {
+pub(super) fn sum16(data: &[u8], mut sum: u64) -> u64 {
     for w in data.chunks(2) {
         sum += u64::from(u16::from_be_bytes([w[0], w.get(1).copied().unwrap_or(0)]));
     }
     sum
 }
 
-fn fold(mut sum: u64) -> u16 {
+pub(super) fn fold(mut sum: u64) -> u16 {
     while sum >> 16 != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
