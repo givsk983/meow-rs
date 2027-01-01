@@ -200,6 +200,8 @@ impl ProxyAdapter for DialerProxyAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         // `[dialer, inner]`: dialer dials inner's server, inner connects to the
         // real target via `connect_over`. An unresolvable front hop must fail —
         // dialling direct would leak past a chain configured for policy reasons.
@@ -237,6 +239,8 @@ impl ProxyAdapter for DialerProxyAdapter {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         if !self.transparent {
             // First refusal only — a UDP NAT rebuild re-dials, and the
             // flow already cost the match scan its `Unusable` warn.

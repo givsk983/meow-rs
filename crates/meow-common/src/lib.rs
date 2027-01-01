@@ -41,6 +41,10 @@ pub mod metadata;
 pub mod network;
 pub mod nftset;
 pub mod outbound_iface;
+#[cfg(target_os = "android")]
+pub mod minclash_instance;
+#[cfg(target_os = "android")]
+pub mod minclash_protection;
 pub mod process_lookup;
 pub mod protocol_clock;
 pub mod replay_window;

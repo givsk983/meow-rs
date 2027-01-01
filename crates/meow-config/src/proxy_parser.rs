@@ -133,6 +133,8 @@ impl ProxyAdapter for WrappedProxy {
         self.adapter.support_udp()
     }
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         // The node's resolved dialer opts scope the whole adapter call:
         // server/target resolution, the TCP socket, and — for WireGuard —
         // the endpoint UDP socket bound lazily inside `ensure_pump`
@@ -146,6 +148,8 @@ impl ProxyAdapter for WrappedProxy {
         .await
     }
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         meow_common::dialer_opts_scope(
             self.effective_dialer_opts(),
             self.adapter.dial_udp(metadata),
@@ -1725,7 +1729,10 @@ fn parse_direct(
         adapter = adapter.with_connect_timeout(std::time::Duration::from_secs(secs));
     }
 
-    if let Some(v) = config.get("dns") {
+    let nameservers = config.get("dns");
+    #[cfg(target_os = "android")]
+    let nameservers = nameservers.filter(|_| meow_common::minclash_protection::policy().strict_dns.is_none());
+    if let Some(v) = nameservers {
         let entries: Vec<String> = match v {
             serde_json::Value::String(s) => vec![s.clone()],
             serde_json::Value::Array(seq) => seq

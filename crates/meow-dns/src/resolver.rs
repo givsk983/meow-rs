@@ -344,6 +344,8 @@ pub struct Resolver {
     /// `DirectHostResolver`). Carried by this generation so a config swap
     /// replaces main and direct lookups together.
     direct: Option<Arc<Resolver>>,
+    #[cfg(target_os = "android")]
+    minclash_bootstrap: bool,
 }
 
 impl Resolver {
@@ -878,6 +880,8 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         }
     }
 
@@ -1173,6 +1177,8 @@ impl Resolver {
             fakeip_ttl: DEFAULT_FAKE_IP_TTL,
             ipv6,
             direct: None,
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         })
     }
 
@@ -1342,6 +1348,12 @@ impl Resolver {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub fn with_minclash_bootstrap(mut self) -> Self {
+        self.minclash_bootstrap = true;
+        self
+    }
+
     /// Resolve `host` to every enabled address.
     ///
     /// `Ok(Some(ips))` — at least one dialable address; `Ok(None)` — the
@@ -1362,10 +1374,15 @@ impl Resolver {
         // already knows (`hosts:` + cache) and otherwise fall back to the
         // system resolver: a proxied nameserver's domain is resolved
         // remotely anyway, so this path only serves adapter dial targets.
-        if meow_common::socket_protect::in_dns_via_proxy_dial() {
+        let in_proxy_dial = meow_common::socket_protect::in_dns_via_proxy_dial();
+        #[cfg(target_os = "android")]
+        let in_proxy_dial = in_proxy_dial && !self.minclash_bootstrap;
+        if in_proxy_dial {
             if let Some(ips) = self.resolve_ips_local(host) {
                 return Ok(Some(ips));
             }
+            #[cfg(target_os = "android")]
+            meow_common::minclash_protection::system_dns_blocked()?;
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
                 .await?
                 .map(|addr| addr.ip())

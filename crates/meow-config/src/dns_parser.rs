@@ -34,6 +34,16 @@ pub async fn parse_dns(
     rule_providers: &HashMap<String, Arc<RuleProvider>>,
     prior: Option<&Resolver>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    #[cfg(target_os = "android")]
+    let protection = {
+        let policy = meow_common::minclash_protection::policy();
+        for target in policy.apps.values().chain(policy.strict_dns.iter().map(|dns| &dns.proxy)) {
+            if !proxy_registry.contains_key(target.as_str()) {
+                anyhow::bail!("protected proxy is missing: {target}");
+            }
+        }
+        policy
+    };
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
     // become hard errors; transient resolution failures stay lenient.
@@ -97,6 +107,19 @@ pub async fn parse_dns(
         dns.direct_nameserver.as_deref().unwrap_or(&[]),
         prefer_h3,
     ))?;
+
+    #[cfg(target_os = "android")]
+    let (main_urls, direct_ns_urls) = if let Some(policy) = &protection.strict_dns {
+        let through_proxy = |mut entries: Vec<NameServerEntry>| {
+            for entry in &mut entries {
+                entry.proxy = Some(policy.proxy.clone());
+            }
+            entries
+        };
+        (through_proxy(main_urls), through_proxy(direct_ns_urls))
+    } else {
+        (main_urls, direct_ns_urls)
+    };
 
     // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
     // URL strings until the policy builder parses them. Computed *before* the
@@ -238,8 +261,7 @@ pub async fn parse_dns(
         if use_hosts && use_system_hosts {
             merge_system_hosts(&mut proxy_hosts).await;
         }
-        Some(Arc::new(
-            Resolver::new_with_bootstrap_with_proxies(
+        let resolver = Resolver::new_with_bootstrap_with_proxies(
                 proxy_ns_urls,
                 vec![],
                 default_ns_urls.clone(),
@@ -253,8 +275,14 @@ pub async fn parse_dns(
                 crate::is_offline_validate(),
             )
             .await
-            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?,
-        ))
+            .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?;
+        #[cfg(target_os = "android")]
+        let resolver = if protection.strict_dns.as_ref().is_some_and(|policy| policy.bootstrap) {
+            resolver.with_minclash_bootstrap()
+        } else {
+            resolver
+        };
+        Some(Arc::new(resolver))
     };
 
     // Build nameserver-policy if configured.

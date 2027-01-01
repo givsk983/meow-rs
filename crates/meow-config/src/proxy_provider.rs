@@ -267,6 +267,7 @@ fn split_exclude_types(raw: Option<&[String]>) -> Vec<String> {
 }
 
 enum Vehicle {
+    Inline,
     File(PathBuf),
     Http {
         url: String,
@@ -377,6 +378,9 @@ impl ProxyProvider {
                 };
                 (Vehicle::Http { url, cache_path }, "HTTP")
             }
+
+            #[cfg(target_os = "android")]
+            "inline" if crate::module_trial::enabled() => (Vehicle::Inline, "Inline"),
             t => return Err(format!("unknown proxy-provider type '{t}'")),
         };
 
@@ -632,6 +636,10 @@ impl ProxyProvider {
     async fn fetch_source(&self) -> Result<(String, Option<SubscriptionUserinfo>), String> {
         let registry = &self.dialer_registry;
         match &self.vehicle {
+
+            Vehicle::Inline => self.def.extra.get("payload")
+                .map(|payload| (payload.0.to_string(), None))
+                .ok_or_else(|| "inline proxy-provider requires a payload".to_owned()),
             Vehicle::File(path) => tokio::fs::read_to_string(path)
                 .await
                 .map(|text| (text, None))
@@ -707,7 +715,7 @@ impl ProxyProvider {
                     .await
                     .map(|text| (text, Source::Cache))
             }
-            Vehicle::File(_) => Err(e),
+            Vehicle::File(_) | Vehicle::Inline => Err(e),
         }
     }
 
@@ -947,7 +955,7 @@ impl ProxyProvider {
     /// the only vehicle whose payload is operator-authored, and the only
     /// one the synchronous materialize path can validate before commit.
     pub(crate) fn is_file_vehicle(&self) -> bool {
-        matches!(self.vehicle, Vehicle::File(_))
+        matches!(self.vehicle, Vehicle::File(_) | Vehicle::Inline)
     }
 
     /// The startup fetch for a provider without a usable cache. `Err` only
@@ -1015,7 +1023,7 @@ impl ProxyProvider {
                 // fail-closed on them. Remote bytes degrade to the
                 // acquisition shape — the feed's owner cannot veto this
                 // daemon's config by serving malformed content.
-                if strict && self.is_file_vehicle() {
+                if (strict && self.is_file_vehicle()) || matches!(self.vehicle, Vehicle::Inline) {
                     return Err(anyhow::anyhow!("proxy-provider '{}': {e}", self.name));
                 }
                 warn_initial_load_failure(self, &e.to_string());
@@ -1786,7 +1794,7 @@ pub async fn load_proxy_providers_within(
                 continue;
             }
         };
-        if matches!(provider.vehicle, Vehicle::File(_)) {
+        if provider.is_file_vehicle() {
             // A `file:` payload is local, operator-authored content — it
             // must read identically under `-t` and at boot, so it loads
             // before the offline short-circuit below (mirroring the

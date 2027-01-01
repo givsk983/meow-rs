@@ -185,6 +185,15 @@ impl NameServerEntry {
         // hostname).
         let is_encrypted_form =
             s.starts_with("tls://") || s.starts_with("https://") || s.starts_with("quic://");
+
+        #[cfg(target_os = "android")]
+        let s = if is_encrypted_form && s.ends_with("#DIRECT")
+            && std::env::var("MINCLASH_MODULE_TRIAL").as_deref() == Ok("1")
+        {
+            s.strip_suffix("#DIRECT").unwrap_or(s)
+        } else {
+            s
+        };
         let mut head: Cow<'_, str> = Cow::Borrowed(s);
         let mut query_proxy: Option<String> = None;
         let mut query_h3: Option<H3Policy> = None;

@@ -1252,6 +1252,8 @@ pub fn apply_ip_version_filter(
 /// hook — libc's resolver sockets cannot be protected), then cache the
 /// answer. Never returns an empty `Vec`.
 async fn resolve_addrs_system(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    #[cfg(target_os = "android")]
+    crate::minclash_protection::system_dns_blocked()?;
     if let Some(cached) = sys_cache_get(host, port) {
         return Ok(cached);
     }
