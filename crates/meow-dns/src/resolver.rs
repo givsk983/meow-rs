@@ -346,6 +346,8 @@ pub struct Resolver {
     direct: Option<Arc<Resolver>>,
     #[cfg(target_os = "android")]
     minclash_bootstrap: bool,
+    #[cfg(target_os = "android")]
+    pub private_apps: Option<Vec<String>>,
 }
 
 impl Resolver {
@@ -882,6 +884,8 @@ impl Resolver {
             direct: None,
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         }
     }
 
@@ -1179,6 +1183,8 @@ impl Resolver {
             direct: None,
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         })
     }
 

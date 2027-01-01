@@ -1487,6 +1487,8 @@ impl RawNftset {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawDns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minclash_private_apps: Option<Vec<String>>,
     pub enable: Option<bool>,
     /// Add answers of domains the rules route through the
     /// core to nftables sets (see `meow_common::nftset`).

@@ -1616,7 +1616,7 @@ pub async fn serve_dns_outbound_stream<S: AsyncRead + AsyncWrite + Unpin>(
 /// orderly EOF before the first prefix byte — the caller closes cleanly;
 /// anything shorter than a header or longer than `max_len` is a protocol
 /// error that ends the stream without an answer.
-async fn read_dns_frame<S: AsyncRead + Unpin>(
+pub async fn read_dns_frame<S: AsyncRead + Unpin>(
     stream: &mut S,
     max_len: usize,
 ) -> std::io::Result<Option<Vec<u8>>> {
@@ -1638,7 +1638,7 @@ async fn read_dns_frame<S: AsyncRead + Unpin>(
 }
 
 /// Write `response` as one length-prefixed DNS frame.
-async fn write_dns_frame<S: AsyncWrite + Unpin>(
+pub async fn write_dns_frame<S: AsyncWrite + Unpin>(
     stream: &mut S,
     response: &[u8],
 ) -> std::io::Result<()> {
@@ -1659,7 +1659,7 @@ async fn write_dns_frame<S: AsyncWrite + Unpin>(
 /// included), then the bounded upstream pipeline. `Ok(None)` means no
 /// answer is owed — non-query traffic is a protocol event the caller
 /// ends the exchange on, exactly like the listener.
-async fn answer_wire(
+pub async fn answer_wire(
     query: &[u8],
     resolver: &Resolver,
     budget: &Arc<tokio::sync::Semaphore>,

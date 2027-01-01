@@ -1676,6 +1676,8 @@ async fn run(
         config.dialer_registry,
     );
     tunnel.spawn_background_tasks();
+    #[cfg(all(target_os = "android", feature = "listener-tun"))]
+    meow_listener::tun::system_dns::start(tunnel.clone());
 
     // Spawn periodic health checks for fallback / url-test proxy groups.
     // The supervisor lives on the tunnel so config reloads can reconcile
