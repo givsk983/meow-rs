@@ -2742,6 +2742,7 @@ dependencies = [
  "smallvec",
  "smol_str",
  "smoltcp",
+ "socket2",
  "subtle",
  "tempfile",
  "thiserror",

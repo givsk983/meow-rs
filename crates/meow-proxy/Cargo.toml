@@ -209,6 +209,7 @@ parking_lot = { workspace = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true }
 libc = { workspace = true }
+socket2 = { workspace = true }
 smol_str = { workspace = true }
 smallvec = { workspace = true }
 http = { workspace = true }

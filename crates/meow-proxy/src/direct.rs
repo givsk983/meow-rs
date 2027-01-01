@@ -190,6 +190,9 @@ impl LocalTargetGuard {
         }
     }
 }
+#[cfg(target_os = "android")]
+#[path = "android_recv.rs"]
+mod android_recv;
 
 pub struct DirectAdapter {
     /// `Direct` normally; `Compatible` for the built-in `COMPATIBLE`
@@ -605,7 +608,17 @@ impl MultiCandidateDirectConn {
     ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
         let sockets = self.sockets.lock().unwrap();
         for (_, socket) in sockets.iter() {
+            #[cfg(target_os = "android")]
+            match android_recv::poll_recv(socket, cx, buf) {
+                std::task::Poll::Ready(Ok(packet)) => return std::task::Poll::Ready(Ok(packet)),
+                std::task::Poll::Ready(Err(e)) => {
+                    return std::task::Poll::Ready(Err(MeowError::Io(e)));
+                }
+                std::task::Poll::Pending => continue,
+            }
+            #[cfg(not(target_os = "android"))]
             let mut rb = tokio::io::ReadBuf::new(buf);
+            #[cfg(not(target_os = "android"))]
             match socket.poll_recv_from(cx, &mut rb) {
                 std::task::Poll::Ready(Ok(src)) => {
                     return std::task::Poll::Ready(Ok((rb.filled().len(), src)));
@@ -715,6 +728,13 @@ impl ProxyPacketConn for DirectPacketConn {
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
         match self {
+            #[cfg(target_os = "android")]
+            Self::Single { socket, .. } => {
+                std::future::poll_fn(|cx| android_recv::poll_recv(socket, cx, buf))
+                    .await
+                    .map_err(MeowError::Io)
+            }
+            #[cfg(not(target_os = "android"))]
             Self::Single { socket, .. } => socket.recv_from(buf).await.map_err(MeowError::Io),
             Self::MultiCandidate(multi) => {
                 std::future::poll_fn(|cx| multi.poll_read_packet(cx, buf)).await
@@ -790,6 +810,11 @@ impl PollPacketConn for DirectPacketConn {
         buf: &mut [u8],
     ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
         match self {
+            #[cfg(target_os = "android")]
+            Self::Single { socket, .. } => {
+                android_recv::poll_recv(socket, cx, buf).map_err(MeowError::Io)
+            }
+            #[cfg(not(target_os = "android"))]
             Self::Single { socket, .. } => {
                 let mut rb = tokio::io::ReadBuf::new(buf);
                 socket
@@ -977,6 +1002,8 @@ impl ProxyAdapter for DirectAdapter {
                         continue;
                     }
                 };
+                #[cfg(target_os = "android")]
+                android_recv::enable(&socket, addr.ip().is_ipv4()).map_err(MeowError::Io)?;
                 meow_common::enlarge_udp_recv_buffer(&socket);
                 let remaining = &candidates[index + 1..];
                 if remaining.is_empty() {
@@ -996,6 +1023,11 @@ impl ProxyAdapter for DirectAdapter {
                         continue;
                     }
                     if let Ok(extra) = meow_common::bind_udp_for_peer(candidate.ip()).await {
+                        #[cfg(target_os = "android")]
+                        if android_recv::enable(&extra, candidate.ip().is_ipv4()).is_err() {
+                            failed_classes[key as usize] = true;
+                            continue;
+                        }
                         meow_common::enlarge_udp_recv_buffer(&extra);
                         sockets.push((key, extra));
                     } else {
@@ -1060,6 +1092,8 @@ impl ProxyAdapter for DirectAdapter {
         let socket = meow_common::bind_udp_for_peer(peer)
             .await
             .map_err(MeowError::Io)?;
+        #[cfg(target_os = "android")]
+        android_recv::enable(&socket, peer.to_canonical().is_ipv4()).map_err(MeowError::Io)?;
         meow_common::enlarge_udp_recv_buffer(&socket);
         Ok(Box::new(DirectPacketConn::Single {
             socket,

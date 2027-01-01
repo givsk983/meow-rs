@@ -35,6 +35,8 @@ pub mod controller_file;
 pub mod dial;
 #[cfg(target_os = "android")]
 pub mod android_direct;
+#[cfg(target_os = "android")]
+pub mod android_ingress;
 pub mod dns_mode;
 pub mod error;
 pub mod fs_util;
