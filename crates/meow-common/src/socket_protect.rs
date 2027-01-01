@@ -336,6 +336,9 @@ pub fn routing_mark_pinned() -> bool {
     ROUTING_MARK_PINS.load(std::sync::atomic::Ordering::Relaxed) > 0
 }
 
+#[cfg(target_os = "android")]
+tokio::task_local! { pub static MINCLASH_DNS_TCP: (); }
+
 /// Dial an outbound TCP stream to an already-resolved [`SocketAddr`]. On
 /// Android, applies the installed `SocketProtector` (if any) to the
 /// socket fd before `connect()` so the connection bypasses the VPN.
