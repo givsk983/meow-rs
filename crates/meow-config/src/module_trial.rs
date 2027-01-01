@@ -91,6 +91,8 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         }
     }
     meow_common::process_lookup::enable_inbound_process_info();
+    // Read before the module fills in default upstreams the profile never named.
+    let profile_bootstrap = profile_bootstrap(config.dns.as_ref());
     if let Some(dns) = config.dns.as_mut() {
         // Android may resolve on behalf of a bypassed socket. Synthetic
         // addresses cannot be routed outside the TUN. Apply on reload too.
@@ -133,7 +135,7 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
     }
     if let Some(policy) = &meow_common::minclash_protection::policy().strict_dns {
         let use_hosts = config.dns.as_ref().and_then(|dns| dns.use_hosts).unwrap_or(true);
-        let bootstrap = if policy.bootstrap { &DOH[..] } else { &["rcode://refused"][..] };
+        let bootstrap = strict_bootstrap(policy.bootstrap, profile_bootstrap);
         config.dns = Some(serde_json::from_value::<RawDns>(serde_json::json!({
             "enable": true,
             "enhanced-mode": "fake-ip",
@@ -147,6 +149,75 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         }))?);
     }
     Ok(())
+}
+
+/// The strict DNS `proxy-server-nameserver`. Direct Cloudflare is blocked on
+/// some networks, so the profile's own upstreams join it. The resolver races
+/// them all, and an unreachable one does not delay the others.
+fn strict_bootstrap(allowed: bool, profile: Vec<String>) -> Vec<String> {
+    if !allowed {
+        return vec!["rcode://refused".to_owned()];
+    }
+    let mut urls: Vec<String> = DOH.iter().map(|url| (*url).to_owned()).collect();
+    for url in profile {
+        if !urls.contains(&url) {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
+/// At most this many profile upstreams join the strict DNS bootstrap.
+const MAX_PROFILE_BOOTSTRAP: usize = 4;
+
+/// Upstreams from the profile that strict DNS may use to look up node names
+/// before any proxy is up: the node DNS (`proxy-server-nameserver`), or the
+/// main `nameserver` when the node DNS names none, as Mihomo falls back.
+fn profile_bootstrap(dns: Option<&RawDns>) -> Vec<String> {
+    let Some(dns) = dns else { return Vec::new() };
+    let usable = |list: Option<&Vec<String>>| {
+        let mut urls: Vec<String> = Vec::new();
+        for url in list.into_iter().flatten().filter_map(|url| bootstrap_upstream(url)) {
+            if !urls.contains(&url) {
+                urls.push(url);
+            }
+        }
+        urls
+    };
+    let mut urls = usable(dns.proxy_server_nameserver.as_ref());
+    if urls.is_empty() {
+        urls = usable(dns.nameserver.as_ref());
+    }
+    urls.truncate(MAX_PROFILE_BOOTSTRAP);
+    urls
+}
+
+/// An encrypted upstream at a fixed public address that is dialed directly.
+/// A host name would need another resolver, which strict DNS refuses, and
+/// plain DNS would show the names to the local network.
+fn bootstrap_upstream(url: &str) -> Option<String> {
+    use meow_dns::{HostOrIp, NameServerUrl};
+    let url = url.trim();
+    // Profiles mark direct encrypted upstreams with Mihomo's `#DIRECT`. It is
+    // not an SNI, and the bootstrap dials directly anyway.
+    let url = url.strip_suffix("#DIRECT").unwrap_or(url);
+    let entry = meow_dns::NameServerEntry::parse(url).ok()?;
+    let (NameServerUrl::Https { addr: HostOrIp::Ip(ip), .. }
+        | NameServerUrl::Tls { addr: HostOrIp::Ip(ip), .. }
+        | NameServerUrl::Quic { addr: HostOrIp::Ip(ip), .. }) = entry.url
+    else {
+        return None;
+    };
+    let local = match ip {
+        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
+            || v4.is_multicast() || v4.is_broadcast()
+            // The fake-ip pool: such an address would need the TUN.
+            || (v4.octets()[0] == 198 && v4.octets()[1] & 0xfe == 18),
+        std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
+            || v6.segments()[0] & 0xffc0 == 0xfe80
+            || v6.to_ipv4_mapped().is_some(),
+    };
+    (entry.proxy.is_none() && !local).then(|| url.to_owned())
 }
 
 /// A tailscale node that accepts or advertises inbound tailnet traffic, which
@@ -307,5 +378,88 @@ mod tests {
         let policy = dns.nameserver_policy.unwrap();
         assert!(!policy.contains_key("example.com"));
         assert!(matches!(policy.get("example.org"), Some(RawNspValue::Many(urls)) if urls == &["8.8.8.8"]));
+    }
+
+    fn dns(value: serde_json::Value) -> RawDns {
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn bootstrap_keeps_only_direct_encrypted_ip_upstreams() {
+        for kept in [
+            "https://223.5.5.5/dns-query",
+            "https://223.5.5.5/dns-query#DIRECT",
+            "tls://1.12.12.12:853",
+            "https://1.12.12.12/dns-query#doh.pub",
+            "https://[2400:3200::1]/dns-query",
+            "https://223.6.6.6/dns-query?h3=prefer",
+        ] {
+            let want = kept.strip_suffix("#DIRECT").unwrap_or(kept);
+            assert_eq!(bootstrap_upstream(kept).as_deref(), Some(want), "{kept}");
+        }
+        for dropped in [
+            "223.5.5.5",
+            "udp://223.5.5.5",
+            "tcp://223.5.5.5",
+            "system",
+            "dhcp://system",
+            "rcode://refused",
+            "https://dns.alidns.com/dns-query",
+            "tls://dot.pub",
+            "https://223.5.5.5/dns-query?proxy=Node",
+            "https://127.0.0.1/dns-query",
+            "https://0.0.0.0/dns-query",
+            "https://169.254.1.1/dns-query",
+            "https://198.18.0.2/dns-query",
+            "https://[::1]/dns-query",
+            "https://[fe80::1]/dns-query",
+            "https://[::ffff:127.0.0.1]/dns-query",
+            "not a url",
+        ] {
+            assert_eq!(bootstrap_upstream(dropped), None, "{dropped}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_prefers_node_dns_and_falls_back_to_main_dns() {
+        let node = dns(serde_json::json!({
+            "proxy-server-nameserver": ["https://223.5.5.5/dns-query#DIRECT", "https://1.1.1.1/dns-query#DIRECT",
+                "https://dns.alidns.com/dns-query"],
+            "nameserver": ["tls://1.12.12.12"],
+        }));
+        assert_eq!(profile_bootstrap(Some(&node)),
+            ["https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"]);
+
+        // Node DNS that names only host names still counts as unset.
+        let main = dns(serde_json::json!({
+            "proxy-server-nameserver": ["https://dns.alidns.com/dns-query"],
+            "nameserver": ["https://doh.pub/dns-query", "tls://1.12.12.12", "114.114.114.114"],
+        }));
+        assert_eq!(profile_bootstrap(Some(&main)), ["tls://1.12.12.12"]);
+
+        assert!(profile_bootstrap(None).is_empty());
+        assert!(profile_bootstrap(Some(&dns(serde_json::json!({"enable": true})))).is_empty());
+
+        let many = dns(serde_json::json!({
+            "proxy-server-nameserver": (1..=6).map(|n| format!("https://223.5.5.{n}/dns-query"))
+                .chain(["https://223.5.5.1/dns-query#DIRECT".to_owned()]).collect::<Vec<_>>(),
+        }));
+        let picked = profile_bootstrap(Some(&many));
+        assert_eq!(picked.len(), MAX_PROFILE_BOOTSTRAP);
+        assert_eq!(picked[0], "https://223.5.5.1/dns-query");
+    }
+
+    #[test]
+    fn strict_bootstrap_adds_profile_upstreams_to_cloudflare() {
+        assert_eq!(strict_bootstrap(false, vec!["https://223.5.5.5/dns-query".into()]), ["rcode://refused"]);
+        assert_eq!(strict_bootstrap(true, Vec::new()), DOH);
+        let urls = strict_bootstrap(true,
+            vec!["https://1.1.1.1/dns-query".into(), "https://223.5.5.5/dns-query".into()]);
+        assert_eq!(urls[..DOH.len()], DOH);
+        assert_eq!(urls[DOH.len()..], ["https://223.5.5.5/dns-query"]);
+        // The result must load as the resolver's upstream list.
+        for url in &urls {
+            meow_dns::NameServerEntry::parse(url).expect(url);
+        }
     }
 }
