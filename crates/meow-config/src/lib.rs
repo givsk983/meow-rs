@@ -752,6 +752,33 @@ pub fn parse_tun_config(
         });
     };
 
+    #[cfg(target_os = "android")]
+    let managed;
+    #[cfg(target_os = "android")]
+    let r = if module_trial::enabled() {
+        managed = module_trial::tun_for_supervisor(r)?;
+        &managed
+    } else {
+        r
+    };
+
+    #[cfg(target_os = "android")]
+    if r.enable {
+        for (name, value) in [
+            ("strict-route", &r.strict_route),
+            ("auto-detect-interface", &r.auto_detect_interface),
+            ("auto-redirect", &r.auto_redirect),
+            ("route-address", &r.route_address),
+            ("route-exclude-address", &r.route_exclude_address),
+            ("include-uid", &r.include_uid),
+            ("exclude-uid", &r.exclude_uid),
+        ] {
+            if value.as_ref().is_some_and(|value| value != &serde_json::Value::Bool(false)) {
+                anyhow::bail!("tun.{name}: Android Root TUN delegates policy to its supervisor");
+            }
+        }
+    }
+
     // Warn on upstream-only fields (Class B per ADR-0002; policy of #328:
     // never silently ignore a mihomo flag).
     for (name, val) in [
@@ -822,6 +849,9 @@ pub fn parse_tun_config(
     });
 
     let (auto_route, route_mode) = parse_auto_route(r)?;
+    if cfg!(target_os = "android") && r.enable && auto_route {
+        anyhow::bail!("Android Root TUN requires auto-route: false and supervisor-managed routes");
+    }
     let global = auto_route && route_mode == TunRouteMode::Global;
 
     let outbound_interface = raw_outbound_interface(r);
@@ -843,13 +873,14 @@ pub fn parse_tun_config(
     // device would capture nothing, so it is normalised out for the same
     // restart-diff reason as `outbound-interface` above.
     let inet6_address = parse_inet6_address("tun.inet6-address", r.inet6_address.as_ref())?;
-    if inet6_address.is_some() && !global {
+    let supports_ipv6 = global || cfg!(target_os = "android");
+    if inet6_address.is_some() && !supports_ipv6 {
         warn!(
             "tun.inet6-address: only used when auto-route captures all traffic \
              ('auto-route: true'); ignored (the device stays IPv4-only)"
         );
     }
-    let inet6_address = inet6_address.filter(|_| global);
+    let inet6_address = inet6_address.filter(|_| supports_ipv6);
 
     Ok(TunConfig {
         enable: r.enable,
@@ -4264,21 +4295,37 @@ fn rebuild_from_raw_impl(
     };
     let ruleset_map = rule_provider::live_ruleset_map(&rule_providers);
 
+    // A skipped rule can send traffic through a different outlet.
+    let rule_strictness = if strict {
+        rule_parser::RuleStrictness::Strict
+    } else {
+        #[cfg(target_os = "android")]
+        if module_trial::enabled() {
+            rule_parser::RuleStrictness::Trial
+        } else {
+            rule_parser::RuleStrictness::Lenient
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            rule_parser::RuleStrictness::Lenient
+        }
+    };
+
     // Parse sub-rules before top-level rules so that SUB-RULE entries in
     // `rules:` can resolve against already-built blocks.
     let sub_rules = match raw.sub_rules.as_ref() {
         Some(map) if !map.is_empty() => {
-            sub_rules_parser::parse_sub_rules(map, &ruleset_map, ctx, strict)?
+            sub_rules_parser::parse_sub_rules_with_strictness(map, &ruleset_map, ctx, rule_strictness)?
         }
         _ => HashMap::new(),
     };
 
-    let rules = rule_parser::parse_rules_full(
+    let rules = rule_parser::parse_rules_with_strictness(
         raw.rules.as_deref().unwrap_or(&[]),
         &ruleset_map,
         ctx,
         &sub_rules,
-        strict,
+        rule_strictness,
     )?;
 
     // Validate: any `SUB-RULE` reference in top-level rules must point at a

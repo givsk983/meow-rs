@@ -429,6 +429,12 @@ impl TunnelInner {
     ///   there through its default `override-destination: true`, whose
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
+    #[cfg(target_os = "android")]
+    pub fn android_socket_ownership_enabled(&self) -> bool {
+        self.process_policy.get() != ProcessLookupMode::Off
+            || !meow_common::minclash_protection::policy().apps.is_empty()
+    }
+
     pub fn pre_handle_metadata(&self, metadata: &mut Metadata) -> PreHandleVerdict {
         // `fixMetadata` parity: an IP literal in `host` IS the
         // destination, not a name — fold it into `dst_ip` so a

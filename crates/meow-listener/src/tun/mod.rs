@@ -76,6 +76,33 @@ mod local_dns;
 mod outbound_binding;
 #[cfg(target_os = "linux")]
 mod policy_route;
+#[cfg(target_os = "android")]
+mod android_owner;
+
+#[cfg(target_os = "android")]
+async fn attach_android_owner(tunnel: &Tunnel, metadata: &mut Metadata, src: SocketAddr, dst: SocketAddr) -> bool {
+    let filter = android_webrtc::tcp_candidate(dst.port());
+    let populate = tunnel.inner().android_socket_ownership_enabled();
+    if filter || populate {
+        let owner = android_owner::lookup(metadata.network, src, dst).await;
+        if populate {
+            return android_owner::apply(metadata, owner.map(|owner| owner.uid))
+                && !(filter && android_webrtc::blocks_package(&metadata.process));
+        }
+        return !owner.and_then(|owner| android_owner::package_name(owner.uid))
+            .is_some_and(|package| android_webrtc::blocks_package(&package));
+    }
+    true
+}
+#[cfg(target_os = "android")]
+mod android_udp;
+#[cfg(target_os = "android")]
+mod android_root;
+#[cfg(target_os = "android")]
+mod android_webrtc;
+#[cfg(target_os = "android")]
+pub use android_root::install_socket_protector as install_android_root_socket_protector;
+#[cfg_attr(target_os = "android", path = "android_routes.rs")]
 mod route;
 mod system;
 mod udp;
@@ -1272,6 +1299,10 @@ impl TunListener {
                                 in_name: name.as_str().into(),
                                 ..Default::default()
                             };
+                            #[cfg(target_os = "android")]
+                            if !attach_android_owner(&tunnel, &mut metadata, src, dst).await {
+                                return;
+                            }
                             if let Some(ov) = route_override {
                                 ov.apply(&mut metadata);
                             }
@@ -1651,6 +1682,10 @@ async fn handle_tcp_flow(
         in_name: in_name.into(),
         ..Default::default()
     };
+    #[cfg(target_os = "android")]
+    if !attach_android_owner(&tunnel, &mut metadata, src, dst).await {
+        return;
+    }
     // The named entry's `proxy`/`rule` override stamps before sniffing
     // and routing, as on every socket listener (upstream's `Additions`).
     if let Some(ov) = route_override {

@@ -545,6 +545,11 @@ fn run_application_inner(
         meow_common::minclash_protection::init()?;
     }
 
+    #[cfg(target_os = "android")]
+    if std::env::var("MINCLASH_MODULE_TRIAL").as_deref() == Ok("1") {
+        meow_config::set_external_plugins_allowed(false);
+    }
+
     if args.test {
         // Validate config only — spin up a minimal runtime for the async load.
         // Offline: a config *test* checks structure, so it must not block on a
