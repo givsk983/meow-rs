@@ -46,6 +46,10 @@ pub(super) fn apply(metadata: &mut Metadata, uid: Option<u32>) -> bool {
     let apps = &meow_common::minclash_protection::policy().apps;
     if let Some(uid) = uid {
         metadata.uid = Some(uid);
+        // A local socket owns this flow, so it is the phone's own app even if
+        // its source is not the TUN address. Forwarded hotspot flows have no
+        // owner and keep the inbound guard.
+        metadata.local_origin = true;
         metadata.minclash_protected = apps.contains_key(&uid);
         if let Some(package) = package_name(uid) {
             metadata.process = package.into();

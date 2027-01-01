@@ -155,6 +155,10 @@ impl CountedPacketConn {
 impl ProxyPacketConn for CountedPacketConn {
     #[cfg(target_os = "android")]
     fn minclash_try_write(&self, buf: &[u8], addr: &SocketAddr) -> Option<meow_common::Result<usize>> {
+        // Match the async and poll writes: a controller-closed flow sends nothing.
+        if self.id.is_some() && self.counters.is_closed() {
+            return Some(Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted).into()));
+        }
         let result = self.conn.minclash_try_write(buf, addr)?;
         if let Ok(n) = &result {
             self.stats.record_upload(&self.counters, *n as Int);
