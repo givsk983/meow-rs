@@ -178,7 +178,8 @@ fn profile_bootstrap(dns: Option<&RawDns>) -> Vec<String> {
     let usable = |list: Option<&Vec<String>>| {
         let mut urls: Vec<String> = Vec::new();
         for url in list.into_iter().flatten().filter_map(|url| bootstrap_upstream(url)) {
-            if !urls.contains(&url) {
+            // Cloudflare is always in the list; do not let it take a slot.
+            if !urls.contains(&url) && !DOH.contains(&url.as_str()) {
                 urls.push(url);
             }
         }
@@ -201,6 +202,12 @@ fn bootstrap_upstream(url: &str) -> Option<String> {
     // Profiles mark direct encrypted upstreams with Mihomo's `#DIRECT`. It is
     // not an SNI, and the bootstrap dials directly anyway.
     let url = url.strip_suffix("#DIRECT").unwrap_or(url);
+    // Any other fragment may be a Mihomo proxy tag, which the DNS parser
+    // turns into `?proxy=` only later. Dialing it directly would bypass the
+    // proxy and send the tag as the TLS server name.
+    if url.contains('#') {
+        return None;
+    }
     let entry = meow_dns::NameServerEntry::parse(url).ok()?;
     let (NameServerUrl::Https { addr: HostOrIp::Ip(ip), .. }
         | NameServerUrl::Tls { addr: HostOrIp::Ip(ip), .. }
@@ -208,13 +215,19 @@ fn bootstrap_upstream(url: &str) -> Option<String> {
     else {
         return None;
     };
+    // Only public addresses: another network may reuse a private one, and
+    // the fake-ip pool would need the TUN.
     let local = match ip {
-        std::net::IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.is_link_local()
-            || v4.is_multicast() || v4.is_broadcast()
-            // The fake-ip pool: such an address would need the TUN.
-            || (v4.octets()[0] == 198 && v4.octets()[1] & 0xfe == 18),
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback() || v4.is_unspecified() || v4.is_link_local() || v4.is_private()
+                || v4.is_multicast() || v4.is_broadcast()
+                || (a == 100 && b & 0xc0 == 64)
+                || (a == 198 && b & 0xfe == 18)
+        }
         std::net::IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
             || v6.segments()[0] & 0xffc0 == 0xfe80
+            || v6.segments()[0] & 0xfe00 == 0xfc00
             || v6.to_ipv4_mapped().is_some(),
     };
     (entry.proxy.is_none() && !local).then(|| url.to_owned())
@@ -390,7 +403,6 @@ mod tests {
             "https://223.5.5.5/dns-query",
             "https://223.5.5.5/dns-query#DIRECT",
             "tls://1.12.12.12:853",
-            "https://1.12.12.12/dns-query#doh.pub",
             "https://[2400:3200::1]/dns-query",
             "https://223.6.6.6/dns-query?h3=prefer",
         ] {
@@ -414,6 +426,16 @@ mod tests {
             "https://[::1]/dns-query",
             "https://[fe80::1]/dns-query",
             "https://[::ffff:127.0.0.1]/dns-query",
+            // Mihomo proxy tags, or an SNI that cannot be told apart from one.
+            "https://8.8.8.8/dns-query#PROXY",
+            "tls://9.9.9.9:853#节点选择",
+            "https://8.8.8.8/dns-query#REJECT",
+            "https://1.12.12.12/dns-query#doh.pub",
+            "https://192.168.1.1/dns-query",
+            "https://10.0.0.1/dns-query",
+            "https://172.16.0.1/dns-query",
+            "https://100.64.0.1/dns-query",
+            "https://[fd00::1]/dns-query",
             "not a url",
         ] {
             assert_eq!(bootstrap_upstream(dropped), None, "{dropped}");
@@ -427,8 +449,7 @@ mod tests {
                 "https://dns.alidns.com/dns-query"],
             "nameserver": ["tls://1.12.12.12"],
         }));
-        assert_eq!(profile_bootstrap(Some(&node)),
-            ["https://223.5.5.5/dns-query", "https://1.1.1.1/dns-query"]);
+        assert_eq!(profile_bootstrap(Some(&node)), ["https://223.5.5.5/dns-query"]);
 
         // Node DNS that names only host names still counts as unset.
         let main = dns(serde_json::json!({
@@ -440,13 +461,13 @@ mod tests {
         assert!(profile_bootstrap(None).is_empty());
         assert!(profile_bootstrap(Some(&dns(serde_json::json!({"enable": true})))).is_empty());
 
-        let many = dns(serde_json::json!({
-            "proxy-server-nameserver": (1..=6).map(|n| format!("https://223.5.5.{n}/dns-query"))
-                .chain(["https://223.5.5.1/dns-query#DIRECT".to_owned()]).collect::<Vec<_>>(),
-        }));
+        let mut node_dns = vec!["https://1.1.1.1/dns-query#DIRECT".to_owned()];
+        node_dns.extend((1..=6).map(|n| format!("https://223.5.5.{n}/dns-query")));
+        node_dns.push("https://223.5.5.1/dns-query#DIRECT".to_owned());
+        let many = dns(serde_json::json!({"proxy-server-nameserver": node_dns}));
         let picked = profile_bootstrap(Some(&many));
-        assert_eq!(picked.len(), MAX_PROFILE_BOOTSTRAP);
-        assert_eq!(picked[0], "https://223.5.5.1/dns-query");
+        // Cloudflare is already in the list and takes no slot.
+        assert_eq!(picked, (1..=4).map(|n| format!("https://223.5.5.{n}/dns-query")).collect::<Vec<_>>());
     }
 
     #[test]
