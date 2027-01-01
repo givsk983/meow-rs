@@ -1169,6 +1169,9 @@ pub(super) async fn put_configs(
                     Some(meow_config::RuleAdmissionOverride {
                         strict: meow_config::effective_rule_strict(raw_config.strict),
                         strict_key_present: raw_config.strict.is_some(),
+                        dead_domain_strict: meow_config::effective_dead_domain_strict(
+                            raw_config.strict,
+                        ),
                     }),
                 )
                 .await

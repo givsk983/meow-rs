@@ -186,6 +186,9 @@ pub fn effective_dead_domain_strict(raw_strict: Option<bool>) -> bool {
 pub struct RuleAdmissionOverride {
     pub strict: bool,
     pub strict_key_present: bool,
+    /// The persisted document's dead-domain verdict. MinClash forces rule
+    /// strictness on Android, so it can no longer be derived from `strict`.
+    pub dead_domain_strict: bool,
 }
 
 /// Grants subscription leniency only if tracked claims cover every copy of a rule string (fail-closed on duplicates).
@@ -4193,7 +4196,10 @@ fn rebuild_from_raw_impl(
 
             let strict_key_present = rule_admission_override
                 .map_or_else(|| raw.strict.is_some(), |o| o.strict_key_present);
-            let dead_domain_strict = rule_strict && strict_key_present;
+            let dead_domain_strict = rule_admission_override.map_or_else(
+                || effective_dead_domain_strict(raw.strict),
+                |o| o.dead_domain_strict,
+            );
 
             let sub_rules = match raw.sub_rules.as_ref() {
                 Some(map) if !map.is_empty() => sub_rules_parser::parse_sub_rules_with_policy(

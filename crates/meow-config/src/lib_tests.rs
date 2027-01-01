@@ -4451,6 +4451,38 @@ rules:
         }
     }
 
+    /// MinClash: Android forces rule strictness, so a spelled `strict: false`
+    /// must still keep dead domain rules lenient through the override.
+    #[test]
+    fn minclash_override_carries_dead_domain_verdict() {
+        let raw = raw_config("strict: false\nrules:\n  - DOMAIN,x.com.,REJECT\n  - MATCH,DIRECT\n");
+        let rebuild = |dead_domain_strict| {
+            rebuild_from_raw_impl(
+                &raw,
+                None,
+                None,
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                &meow_proxy::dialer::ProxyRegistry::default(),
+                &meow_proxy::dialer::ProxyRegistry::default(),
+                &meow_dns::new_dns_outbound_cell(),
+                None,
+                None,
+                false,
+                Some(RuleAdmissionOverride {
+                    strict: true,
+                    strict_key_present: true,
+                    dead_domain_strict,
+                }),
+            )
+        };
+        rebuild(effective_dead_domain_strict(raw.strict))
+            .expect("strict: false keeps a dead domain rule as a warning");
+        assert!(rebuild(true).is_err(), "a strict document rejects the dead domain rule");
+    }
+
     /// Issue #1062 review (F2): the forced retry clones the candidate with
     /// `strict = Some(false)` for broad leniency — provenance for
     /// subscription-contributed rules must thread as structured data, not
@@ -4495,6 +4527,7 @@ rules:
             Some(RuleAdmissionOverride {
                 strict: effective_rule_strict(raw.strict),
                 strict_key_present: raw.strict.is_some(),
+                dead_domain_strict: effective_dead_domain_strict(raw.strict),
             }),
         )
         .expect("the retry must treat the feed rule as leniently as the persisted document");
@@ -4519,6 +4552,7 @@ rules:
             Some(RuleAdmissionOverride {
                 strict: true,
                 strict_key_present: true,
+                dead_domain_strict: true,
             }),
         );
         assert!(
