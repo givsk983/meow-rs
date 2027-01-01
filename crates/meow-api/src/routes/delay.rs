@@ -9,6 +9,7 @@ use super::*;
 
 #[derive(Deserialize)]
 pub(super) struct DelayParams {
+    pub(super) method: Option<String>,
     pub(super) url: Option<String>,
     pub(super) timeout: Option<String>,
     pub(super) expected: Option<String>,
@@ -85,7 +86,9 @@ pub(super) async fn get_proxy_delay(
     // dialer registry, and a mid-probe route swap would fail a chained
     // member closed and report a live node dead (issue #533).
 
-    match probe_and_record(&proxy, &url, expected.as_deref(), timeout).await {
+    let head = params.method.as_deref() == Some("HEAD");
+    let request = probe_and_record(&proxy, &url, expected.as_deref(), timeout);
+    match meow_proxy::health::MINCLASH_HEAD.scope(head, request).await {
         Ok(delay) => Json(DelayResp { delay }).into_response(),
         // upstream: `render.Status(r, http.StatusGatewayTimeout)` → 504.
         Err(meow_proxy::health::UrlTestError::Timeout) => {
