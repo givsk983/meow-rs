@@ -71,6 +71,16 @@ async fn parse_dns_with_system_hosts(
     prior: Option<&Resolver>,
     system_hosts_override: Option<Arc<SystemHosts>>,
 ) -> Result<DnsConfig, anyhow::Error> {
+    #[cfg(target_os = "android")]
+    let protection = {
+        let policy = meow_common::minclash_protection::policy();
+        for target in policy.apps.values().chain(policy.strict_dns.iter().map(|dns| &dns.proxy)) {
+            if !proxy_registry.contains_key(target.as_str()) {
+                anyhow::bail!("protected proxy is missing: {target}");
+            }
+        }
+        policy
+    };
     validate_node_policy_sources(raw)?;
     // `strict` (top-level `strict: true`, issue #533): static config defects
     // become hard errors; transient resolution failures stay lenient.
@@ -140,6 +150,19 @@ async fn parse_dns_with_system_hosts(
         prefer_h3,
     ))?;
     let direct_ns_urls = parse_pool(dns.direct_nameserver.as_deref().unwrap_or_default())?;
+
+    #[cfg(target_os = "android")]
+    let (main_urls, direct_ns_urls) = if let Some(policy) = &protection.strict_dns {
+        let through_proxy = |mut entries: Vec<NameServerEntry>| {
+            for entry in &mut entries {
+                entry.proxy = Some(policy.proxy.clone());
+            }
+            entries
+        };
+        (through_proxy(main_urls), through_proxy(direct_ns_urls))
+    } else {
+        (main_urls, direct_ns_urls)
+    };
 
     // The same `prefer-h3` rewrite for `nameserver-policy` values, which are
     // URL strings until the policy builder parses them. Computed *before* the
@@ -482,6 +505,12 @@ async fn parse_dns_with_system_hosts(
         .await
         .map_err(|e| anyhow::anyhow!("proxy-server-nameserver: {e}"))?;
         proxy_resolver.set_system_hosts(system_hosts.clone());
+        #[cfg(target_os = "android")]
+        let proxy_resolver = if protection.strict_dns.as_ref().is_some_and(|policy| policy.bootstrap) {
+            proxy_resolver.with_minclash_bootstrap()
+        } else {
+            proxy_resolver
+        };
         Some(Arc::new(proxy_resolver))
     };
 

@@ -498,6 +498,8 @@ pub struct Resolver {
     os_fallback: bool,
     #[cfg(feature = "tailscale")]
     tailscale_registry: parking_lot::RwLock<Arc<meow_common::TailscaleRegistry>>,
+    #[cfg(target_os = "android")]
+    minclash_bootstrap: bool,
 }
 
 impl Resolver {
@@ -1258,6 +1260,8 @@ impl Resolver {
             os_fallback: false,
             #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         }
     }
 
@@ -1286,6 +1290,8 @@ impl Resolver {
             os_fallback: false,
             #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         }
     }
 
@@ -1321,6 +1327,8 @@ impl Resolver {
             os_fallback: true,
             #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         }
     }
 
@@ -1631,6 +1639,8 @@ impl Resolver {
             os_fallback: false,
             #[cfg(feature = "tailscale")]
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
+            #[cfg(target_os = "android")]
+            minclash_bootstrap: false,
         })
     }
 
@@ -2026,6 +2036,27 @@ impl Resolver {
             .and_then(|ips| filter_bootstrap_ip_version(ips, ip_version))
     }
 
+    #[cfg(target_os = "android")]
+    pub fn with_minclash_bootstrap(mut self) -> Self {
+        self.minclash_bootstrap = true;
+        self
+    }
+
+    /// MinClash strict DNS: the proxy-server-nameserver resolver bootstraps
+    /// node hostnames through its own (proxied) upstreams instead of the
+    /// proxy-dial fence, whose system-resolver fallback strict DNS forbids.
+    #[inline]
+    fn minclash_bootstrap_exempt(&self) -> bool {
+        #[cfg(target_os = "android")]
+        {
+            self.minclash_bootstrap
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            false
+        }
+    }
+
     /// Resolve `host` to every enabled address.
     ///
     /// `Ok(Some(ips))` — at least one dialable address; `Ok(None)` — the
@@ -2039,6 +2070,7 @@ impl Resolver {
     pub async fn resolve_ips(&self, host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial()
             && !(self.os_fallback && !must_use_protected_system_dns())
+            && !self.minclash_bootstrap_exempt()
         {
             return self.resolve_ips_in_proxy_fence(host, true).await;
         }
@@ -2063,6 +2095,8 @@ impl Resolver {
             if let Some(ips) = bootstrap {
                 return Ok(Some(ips));
             }
+            #[cfg(target_os = "android")]
+            meow_common::minclash_protection::system_dns_blocked()?;
             let mut ips: Vec<IpAddr> = tokio::net::lookup_host((host, 0u16))
                 .await?
                 .map(|addr| addr.ip())
@@ -2323,6 +2357,7 @@ impl Resolver {
     async fn resolve_ips_after_hosts(&self, lookup_host: &str) -> io::Result<Option<Vec<IpAddr>>> {
         if meow_common::socket_protect::in_dns_via_proxy_dial()
             && !(self.os_fallback && !must_use_protected_system_dns())
+            && !self.minclash_bootstrap_exempt()
         {
             return self.resolve_ips_in_proxy_fence(lookup_host, false).await;
         }

@@ -1015,6 +1015,10 @@ impl ProxyProvider {
                 if record {
                     self.logbook_failed(&e.to_string());
                 }
+                // MinClash: an App inline provider holds private nodes; losing
+                // them silently would reroute their apps, so fail the load.
+                #[cfg(target_os = "android")]
+                let strict = strict || (self.is_inline_vehicle() && crate::module_trial::enabled());
                 if strict && self.is_local_vehicle() {
                     return Err(anyhow::anyhow!("proxy-provider '{}': {e}", self.name));
                 }

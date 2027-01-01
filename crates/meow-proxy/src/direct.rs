@@ -365,6 +365,8 @@ impl DirectAdapter {
             // but a `type: direct` user node without `dns:` does not, so this
             // path is live in production and libc folds inet_aton spellings
             // (`0x7f000001`) into IPs here.
+            #[cfg(target_os = "android")]
+            meow_common::minclash_protection::system_dns_blocked()?;
             let addrs: Vec<SocketAddr> =
                 tokio::net::lookup_host((&*metadata.host, metadata.dst_port))
                     .await
@@ -873,6 +875,8 @@ impl ProxyAdapter for DirectAdapter {
     }
 
     async fn dial_tcp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         let local_guard = self.local_target_guard(metadata);
         let mut dests = self.resolve_targets(metadata).await?;
         if let Some(policy) = &self.direct_policy {
@@ -909,6 +913,8 @@ impl ProxyAdapter for DirectAdapter {
     }
 
     async fn dial_udp(&self, metadata: &Metadata) -> Result<Box<dyn ProxyPacketConn>> {
+        #[cfg(target_os = "android")]
+        meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         // Bind the reply socket in the destination's address family. Hardcoding
         // an IPv4 (`0.0.0.0:0`) bind here broke QUIC/HTTP3 direct connections:
         // HTTP/3 origins are almost always dual-stack and the client prefers

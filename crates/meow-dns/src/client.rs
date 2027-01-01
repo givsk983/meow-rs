@@ -1857,6 +1857,8 @@ impl DnsClient {
         let metadata = Metadata {
             network,
             conn_type: ConnType::Inner,
+            #[cfg(target_os = "android")]
+            minclash_protected: meow_common::minclash_protection::policy().strict_dns.is_some(),
             host,
             dst_ip,
             dst_port,

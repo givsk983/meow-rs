@@ -974,6 +974,18 @@ impl TunnelInner {
         record_hit: bool,
         deferred: Option<&mut DecisionHits>,
     ) -> Option<ResolvedTarget> {
+        #[cfg(target_os = "android")]
+        if metadata.minclash_protected {
+            let name = metadata.uid.and_then(|uid| meow_common::minclash_protection::policy().apps.get(&uid))?;
+            let proxy = route.proxies.get(name.as_str())?;
+            meow_common::minclash_protection::check_outbound(proxy.adapter_type(), metadata).ok()?;
+            return Some(ResolvedTarget {
+                adapter: Arc::clone(proxy) as Arc<dyn ProxyAdapter>,
+                rule_name: SmolStr::new_static("MinClashProtection"),
+                rule_payload: SmolStr::from(name.as_str()),
+                route: Arc::clone(route),
+            });
+        }
         let mut scratch = DecisionHits::default();
         let hits = deferred.unwrap_or(&mut scratch);
         // Sample the live `find-process-mode` once for the whole
@@ -1050,6 +1062,10 @@ impl TunnelInner {
     /// needs it. UDP listeners that key flows by the original destination
     /// can use this path and pass a host-only association to the outbound.
     pub async fn resolve_proxy_lazy(&self, metadata: &mut Metadata) -> Option<ResolvedTarget> {
+        #[cfg(target_os = "android")]
+        if metadata.minclash_protected {
+            return self.resolve_proxy_flow(metadata).await;
+        }
         let mode = *self.mode.read();
         // A forced `proxy:` overrides every mode upstream — it must win
         // before this early-out; the special-proxy flow then resolves
