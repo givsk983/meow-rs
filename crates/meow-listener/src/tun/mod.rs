@@ -70,6 +70,8 @@
 
 mod device;
 mod direct_udp;
+#[cfg(target_os = "android")]
+mod android_feedback;
 mod dns;
 #[cfg(target_os = "windows")]
 mod local_dns;
@@ -1091,6 +1093,8 @@ impl TunListener {
         } else {
             (udp::UdpIo::Lwip(udp_socket), None)
         };
+        #[cfg(target_os = "android")]
+        let feedback = Arc::downgrade(&device);
         let (mut pump_in, mut pump_out) = device::spawn_pumps(
             device,
             stack,
@@ -1105,6 +1109,8 @@ impl TunListener {
         // it always reads the sum of the two tables.
         let udp_flows = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         tasks.spawn(udp::run_udp(
+            #[cfg(target_os = "android")]
+            feedback.clone(),
             self.tunnel.clone(),
             udp_io,
             cfg.dns_hijack,
@@ -1117,6 +1123,8 @@ impl TunListener {
         ));
         if let Some(socket) = lwip_udp {
             tasks.spawn(udp::run_udp(
+                #[cfg(target_os = "android")]
+                feedback.clone(),
                 self.tunnel.clone(),
                 udp::UdpIo::Lwip(socket),
                 cfg.dns_hijack,
