@@ -1261,6 +1261,22 @@ impl ProxyProvider {
             } else {
                 (node_map, node_name)
             };
+            // MinClash: remote feeds bypass the profile check in module_trial::prepare.
+            #[cfg(target_os = "android")]
+            if crate::module_trial::enabled() && crate::module_trial::tailscale_accepts_inbound(node_map) {
+                let reason = "the MinClash module uses tailscale only as an outbound node";
+                if strict {
+                    return Err(anyhow::anyhow!("node '{node_name}': {reason}"));
+                }
+                warn!(provider = %self.name, proxy = node_name, "{reason}; keeping an unavailable node");
+                result.push(crate::unavailable_placeholder(
+                    if node_name.is_empty() { "<unnamed>" } else { node_name },
+                    reason,
+                    meow_common::AdapterType::Tailscale,
+                    proxy_parser::StaticFailureClass::InvalidConfiguration,
+                ));
+                continue;
+            }
             match self.parse_node(node_map, node_name, &mut declared) {
                 Ok(proxy) => result.push(proxy),
                 Err(e) if strict => {

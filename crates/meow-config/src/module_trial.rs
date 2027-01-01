@@ -47,24 +47,26 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
     // The App writes every profile itself. Surge modules, scripts and MITM
     // rewrite traffic outside its rule view, and core-side subscriptions fetch
     // profiles the App never checked.
+    let empty_script = |script: &crate::surge_modules::ScriptList| {
+        serde_json::to_value(script).is_ok_and(|value| match value {
+            serde_json::Value::Null => true,
+            serde_json::Value::Array(lines) => lines.is_empty(),
+            serde_json::Value::String(text) => text.trim().is_empty(),
+            _ => false,
+        })
+    };
     if config.module.as_ref().is_some_and(|entries| !entries.is_empty())
-        || config.script.is_some()
+        || config.script.as_ref().is_some_and(|script| !empty_script(script))
         || config.mitm.is_some()
         || config.subscriptions.as_ref().is_some_and(|subs| !subs.is_empty())
     {
         anyhow::bail!("MinClash Rust trial does not run module, script, mitm or subscriptions");
     }
-    for proxy in config.proxies.iter().flatten() {
-        if proxy.get("type").and_then(|v| v.as_str()) != Some("tailscale") {
-            continue;
-        }
-        let on = |key: &str| proxy.get(key).and_then(|v| v.as_bool()) == Some(true);
-        let routes = proxy.get("advertise-routes")
-            .is_some_and(|v| v.as_array().is_none_or(|routes| !routes.is_empty()));
-        if on("inbound") || on("advertise-exit-node") || routes {
-            // Inbound tailnet traffic would reach the phone without passing the TUN rules.
-            anyhow::bail!("MinClash Rust trial uses tailscale only as an outbound node");
-        }
+    let inline_nodes = config.proxy_providers.iter().flatten()
+        .filter(|(_, provider)| provider.provider_type == "inline")
+        .flat_map(|(_, provider)| provider.payload.iter().flatten());
+    if config.proxies.iter().flatten().chain(inline_nodes).any(tailscale_accepts_inbound) {
+        anyhow::bail!("MinClash Rust trial uses tailscale only as an outbound node");
     }
 
     let rules = config.rules.iter().flatten()
@@ -98,11 +100,6 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         if has_endpoint(&dns.listen) {
             anyhow::bail!("MinClash Rust trial supports DNS through TUN only");
         }
-        if dns.enable == Some(false) {
-            // The resolver would fall back to Android's system resolver, which
-            // queries through the TUN it is serving.
-            anyhow::bail!("MinClash Rust trial needs the core DNS enabled");
-        }
         drop_system_upstreams(dns);
         // The App can omit upstreams. Preserve Mihomo's defaults in that case.
         dns.nameserver.get_or_insert_with(|| vec!["https://doh.pub/dns-query".into(), "tls://223.5.5.5:853".into()]);
@@ -126,6 +123,14 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
             anyhow::bail!("private app DNS requires enabled TUN DNS hijack");
         }
     }
+    // Without an enabled core DNS the resolver falls back to Android's system
+    // resolver, which queries through the TUN it is serving. Strict DNS
+    // replaces the block below.
+    if meow_common::minclash_protection::policy().strict_dns.is_none()
+        && !config.dns.as_ref().is_some_and(|dns| dns.enable == Some(true))
+    {
+        anyhow::bail!("MinClash Rust trial needs `dns.enable: true`");
+    }
     if let Some(policy) = &meow_common::minclash_protection::policy().strict_dns {
         let use_hosts = config.dns.as_ref().and_then(|dns| dns.use_hosts).unwrap_or(true);
         let bootstrap = if policy.bootstrap { &DOH[..] } else { &["rcode://refused"][..] };
@@ -142,6 +147,21 @@ pub(super) fn prepare(config: &mut RawConfig) -> anyhow::Result<()> {
         }))?);
     }
     Ok(())
+}
+
+/// A tailscale node that accepts or advertises inbound tailnet traffic, which
+/// would reach the phone without passing the TUN rules.
+pub(super) fn tailscale_accepts_inbound(node: &std::collections::HashMap<String, serde_json::Value>) -> bool {
+    if node.get("type").and_then(|v| v.as_str()) != Some("tailscale") {
+        return false;
+    }
+    let on = |key: &str| node.get(key).and_then(|v| v.as_bool()) == Some(true);
+    let routes = node.get("advertise-routes").is_some_and(|v| match v {
+        serde_json::Value::Null => false,
+        serde_json::Value::Array(routes) => !routes.is_empty(),
+        _ => true,
+    });
+    on("inbound") || on("advertise-exit-node") || routes
 }
 
 /// Android has no resolv.conf for `system` to read, so such an upstream never
@@ -250,10 +270,25 @@ mod tests {
             "proxies:\n  - {name: ts, type: tailscale, inbound: true}\n",
             "proxies:\n  - {name: ts, type: tailscale, advertise-exit-node: true}\n",
             "proxies:\n  - {name: ts, type: tailscale, advertise-routes: [10.0.0.0/8]}\n",
+            "proxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: ts, type: tailscale, inbound: true}\n",
+            "script:\n  - \"a = type=http-request,pattern=^https://x,script-path=a.js\"\n",
         ] {
             let mut config = raw(extra);
             let err = prepare(&mut config).expect_err(extra);
             assert!(!err.to_string().contains("TUN"), "{extra}: rejected before the TUN check: {err}");
+        }
+    }
+
+    #[test]
+    fn empty_script_and_outbound_tailscale_pass_the_feature_check() {
+        for yaml in [
+            "script: []\n",
+            "proxies:\n  - {name: ts, type: tailscale, advertise-routes: null, inbound: false}\n",
+        ] {
+            let mut config = raw(yaml);
+            // The next check wants the App-managed TUN.
+            let err = prepare(&mut config).expect_err(yaml);
+            assert!(err.to_string().contains("TUN"), "{yaml}: {err}");
         }
     }
 
