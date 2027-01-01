@@ -3658,6 +3658,8 @@ async fn rebuild_from_raw_runtime_async(
     .map_err(|e| anyhow::anyhow!("config rebuild task failed: {e}"))?
 }
 
+#[path = "android_reload.rs"]
+mod android_reload;
 mod config_reload;
 mod delay;
 mod observability;

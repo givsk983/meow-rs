@@ -2510,6 +2510,22 @@ impl Tunnel {
         dialer_registry: meow_proxy::dialer::ProxyRegistry,
         https: HttpsPolicy,
     ) -> usize {
+        self.reload_routing_for_apps(None, proxies, rules, sub_rules, mode, dialer_registry, https)
+    }
+
+    /// MinClash: [`Self::reload_routing_with_https`] that cancels only the
+    /// tracked TCP flows of `apps` (see `Statistics::close_connections_for_apps`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn reload_routing_for_apps(
+        &self,
+        apps: Option<&std::collections::HashSet<String>>,
+        proxies: HashMap<SmolStr, Arc<dyn Proxy>>,
+        rules: Vec<Box<dyn Rule>>,
+        sub_rules: HashMap<String, meow_rules::sub_rule::SubRuleBlock>,
+        mode: Option<TunnelMode>,
+        dialer_registry: meow_proxy::dialer::ProxyRegistry,
+        https: HttpsPolicy,
+    ) -> usize {
         // A `type: dns` leaf's conn is an in-process pipe to the shared
         // resolver cell — the swap itself cannot strand it; its next query
         // reads the new generation. Cancelling it would only force a
@@ -2533,7 +2549,7 @@ impl Tunnel {
         let closed = self
             .inner
             .stats
-            .close_connections_counted_where(|leaf| match leaf {
+            .close_connections_for_apps(apps, |leaf| match leaf {
                 Some(leaf) => !dns_leaves.contains(leaf),
                 None => true,
             });

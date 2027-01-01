@@ -1018,7 +1018,7 @@ impl Statistics {
     /// Request closure of all tracked connections and remove their entries.
     /// Returns the number of closure requests, not completed socket teardowns.
     pub fn close_all_connections_counted(&self) -> usize {
-        self.close_matching_connections(true, |_| true)
+        self.close_matching_connections(true, None, |_| true)
     }
 
     /// Close TCP flows during a routing reload, with a leaf filter: `should_close`
@@ -1031,12 +1031,27 @@ impl Statistics {
         &self,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
-        self.close_matching_connections(false, should_close)
+        self.close_matching_connections(false, None, should_close)
+    }
+
+    /// MinClash: [`Self::close_connections_counted_where`] limited to the
+    /// Android apps in `apps` (lowercased process names). `None` closes every
+    /// match; an empty set closes nothing.
+    pub(crate) fn close_connections_for_apps(
+        &self,
+        apps: Option<&std::collections::HashSet<String>>,
+        should_close: impl Fn(Option<&str>) -> bool,
+    ) -> usize {
+        if apps.is_some_and(|names| names.is_empty()) {
+            return 0;
+        }
+        self.close_matching_connections(false, apps, should_close)
     }
 
     fn close_matching_connections(
         &self,
         include_udp: bool,
+        apps: Option<&std::collections::HashSet<String>>,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
         let mut closed = 0;
@@ -1047,6 +1062,17 @@ impl Statistics {
         self.connections.retain(|_, info| {
             if !include_udp && info.metadata.network == meow_common::Network::Udp {
                 return true;
+            }
+            // Headless entries lack attribution and still take the cold path.
+            if let Some(names) = apps {
+                let meta = &info.metadata;
+                if !meta.process.is_empty() {
+                    if !names.contains(&meta.process.to_ascii_lowercase()) {
+                        return true;
+                    }
+                } else if meta.uid.is_some_and(|uid| uid < 10000) {
+                    return true;
+                }
             }
             if !should_close(info.chains.first().map(std::convert::AsRef::as_ref)) {
                 return true;

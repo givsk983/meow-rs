@@ -166,7 +166,10 @@ pub(super) struct PendingRouting {
 
 pub(super) enum RouteInstall {
     KeepTrackedTcp,
-    CancelTrackedTcp { mode: Option<TunnelMode> },
+    CancelTrackedTcp {
+        mode: Option<TunnelMode>,
+        apps: Option<std::collections::HashSet<String>>,
+    },
 }
 
 pub(super) struct PublishReceipt {
@@ -500,8 +503,9 @@ pub(super) async fn swap_config_and_reconcile_tun(
                     );
                     0
                 }
-                RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing_with_https(
+                RouteInstall::CancelTrackedTcp { mode, apps } => {
+                    let n = state.tunnel.reload_routing_for_apps(
+                        apps.as_ref(),
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
@@ -1645,7 +1649,17 @@ pub(super) async fn put_configs(
             strict: raw_config.strict.unwrap_or(false),
             raw_proxy_providers: raw_config.proxy_providers.clone(),
             tailscale_nodes,
-            install: RouteInstall::CancelTrackedTcp { mode },
+            install: RouteInstall::CancelTrackedTcp {
+                mode,
+                apps: if minclash_module_trial()
+                    && !force
+                    && mode.is_none_or(|m| m == state.tunnel.mode())
+                {
+                    super::android_reload::affected(&state.raw_config.read(), &raw_config)
+                } else {
+                    None
+                },
+            },
         }),
         dns,
         lan_acl: Some(resolved_lan_acl),
