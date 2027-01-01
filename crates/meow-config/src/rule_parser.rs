@@ -36,12 +36,92 @@ pub fn parse_rules_with_providers(
 ///
 /// `strict` (top-level `strict: true`, issue #533) promotes an unparseable
 /// rule from warn-and-skip to a hard config error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum RuleStrictness {
+    Lenient,
+    Trial,
+    Strict,
+}
+
+impl RuleStrictness {
+    pub(crate) fn from_strict(strict: bool) -> Self {
+        if strict { Self::Strict } else { Self::Lenient }
+    }
+
+    pub(crate) fn reject_parse_error(self) -> bool {
+        !matches!(self, Self::Lenient)
+    }
+
+    pub(crate) fn check_domain_defect(self, rule: &dyn Rule) -> (Option<&'static str>, bool) {
+        match self {
+            Self::Lenient => (domain_payload_defect(rule), false),
+            Self::Strict => (domain_payload_defect(rule), true),
+            Self::Trial => {
+                if let Some(reason) = strict_domain_payload_defect(rule, false) {
+                    (Some(reason), true)
+                } else {
+                    (domain_payload_defect(rule), false)
+                }
+            }
+        }
+    }
+}
+
+fn strict_domain_payload_defect(rule: &dyn Rule, negated: bool) -> Option<&'static str> {
+    use meow_rules::logic::{AndRule, NotRule, OrRule};
+    if let Some(any) = rule.as_any() {
+        if let Some(and) = any.downcast_ref::<AndRule>() {
+            return and
+                .sub_rules()
+                .iter()
+                .find_map(|leg| strict_domain_payload_defect(leg.as_ref(), negated));
+        }
+        if let Some(or) = any.downcast_ref::<OrRule>() {
+            return or
+                .sub_rules()
+                .iter()
+                .find_map(|leg| strict_domain_payload_defect(leg.as_ref(), negated));
+        }
+        if let Some(not) = any.downcast_ref::<NotRule>() {
+            return strict_domain_payload_defect(not.inner(), true);
+        }
+        if let Some(sub) = any.downcast_ref::<meow_rules::sub_rule::SubRuleRule>() {
+            return sub
+                .cond()
+                .and_then(|cond| strict_domain_payload_defect(cond, negated));
+        }
+    }
+    let defect = domain_payload_defect(rule)?;
+    if !negated && defect == "a dead domain payload — it can never match a normalized host" {
+        None
+    } else {
+        Some(defect)
+    }
+}
+
 pub fn parse_rules_full(
     raw_rules: &[String],
     providers: &HashMap<String, Arc<dyn RuleSet>>,
     ctx: &ParserContext,
     sub_rules: &SubRuleBlocks,
     strict: bool,
+) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
+    parse_rules_with_strictness(
+        raw_rules,
+        providers,
+        ctx,
+        sub_rules,
+        RuleStrictness::from_strict(strict),
+    )
+}
+
+pub(crate) fn parse_rules_with_strictness(
+    raw_rules: &[String],
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    sub_rules: &SubRuleBlocks,
+    strictness: RuleStrictness,
 ) -> Result<Vec<Box<dyn Rule>>, anyhow::Error> {
     let mut rules: Vec<Box<dyn Rule>> = Vec::new();
     for line in raw_rules {
@@ -58,9 +138,10 @@ pub fn parse_rules_full(
                 // empty `DOMAIN-KEYWORD` needle is the reverse defect, a
                 // silent match-all (issue #869). Lenient warns and keeps
                 // the rule; strict fails the load.
-                if let Some(reason) = domain_payload_defect(rule.as_ref()) {
+                let (defect, reject) = strictness.check_domain_defect(rule.as_ref());
+                if let Some(reason) = defect {
                     let message = format!("rules: '{line}' has {reason}");
-                    if strict {
+                    if reject {
                         return Err(anyhow::anyhow!("{message} (strict mode)"));
                     }
                     warn!("{message}");
@@ -77,7 +158,7 @@ pub fn parse_rules_full(
                         "rules: malformed REMATCH-NAME predicate in '{line}': {e}"
                     ));
                 }
-                if strict {
+                if strictness.reject_parse_error() {
                     return Err(anyhow::anyhow!(
                         "rules: failed to parse '{line}' (strict mode): {e}"
                     ));
@@ -374,6 +455,59 @@ mod tests {
     /// literal `+` or dead literal label on `DOMAIN-WILDCARD`, or `..`
     /// on `DOMAIN-KEYWORD`. Lenient warns and keeps the rule;
     /// `strict: true` fails the load.
+    #[test]
+    fn minclash_trial_rule_strictness() {
+        use crate::sub_rules_parser::SubRuleBlocks;
+        use crate::test_support::WarnCapture;
+        let providers = providers();
+        let ctx = ParserContext::default();
+        let sub_rules: SubRuleBlocks = HashMap::from([("blk".to_string(), Arc::new(Vec::new()))]);
+
+        for line in [
+            "DOMAIN-SUFFIX,smartdns链接全球.com,DIRECT",
+            "DOMAIN,x.com.,REJECT",
+            "DOMAIN-WILDCARD,,REJECT",
+            "DOMAIN-KEYWORD,foo*bar,DIRECT",
+            "AND,((DOMAIN,a..b),(DST-PORT,443)),REJECT",
+            "OR,((DOMAIN-SUFFIX,smartdns链接全球.com),(DST-PORT,443)),REJECT",
+            "SUB-RULE,(DOMAIN,a..b),blk",
+        ] {
+            let raw = vec![line.to_string()];
+            let cap = WarnCapture::start();
+            let rules = parse_rules_with_strictness(&raw, &providers, &ctx, &sub_rules, RuleStrictness::Trial)
+                .unwrap_or_else(|e| panic!("trial must allow positive dead domain {line}: {e}"));
+            let warns = cap.take();
+            assert_eq!(rules.len(), 1, "{line}");
+            assert!(warns.contains("dead domain payload"), "{line}: {warns}");
+            assert!(
+                parse_rules_with_strictness(&raw, &providers, &ctx, &sub_rules, RuleStrictness::Strict).is_err(),
+                "explicit strict must still reject {line}"
+            );
+        }
+
+        for (line, needle) in [
+            ("NOT,((DOMAIN,smartdns链接全球.com)),REJECT", "dead domain payload"),
+            ("NOT,((NOT,((DOMAIN,a..b)))),REJECT", "dead domain payload"),
+            ("AND,((DOMAIN,a..b),(NOT,((DOMAIN,c..d)))),REJECT", "dead domain payload"),
+            ("SUB-RULE,(!(DOMAIN,a..b)),blk", "dead domain payload"),
+            ("DOMAIN,,REJECT", "IP-literal"),
+            ("DOMAIN-SUFFIX,,REJECT", "IP-literal"),
+            ("DOMAIN-KEYWORD,,REJECT", "matches every flow"),
+            ("DOMAIN-REGEX,,REJECT", "matches every flow"),
+            ("OR,((DOMAIN,a..b),(NOT,((DOMAIN,c..d)))),REJECT", "dead domain payload"),
+            ("AND,((DOMAIN,a..b),(DOMAIN-KEYWORD,,DIRECT)),REJECT", "failed to parse"),
+            ("UNKNOWN-RULE,example.com,DIRECT", "failed to parse"),
+            ("RULE-SET,missing,DIRECT", "failed to parse"),
+            ("IP-CIDR,not-a-cidr,DIRECT", "failed to parse"),
+        ] {
+            let raw = vec![line.to_string()];
+            let err = parse_rules_with_strictness(&raw, &providers, &ctx, &sub_rules, RuleStrictness::Trial)
+                .err()
+                .unwrap_or_else(|| panic!("trial must reject {line}"));
+            assert!(err.to_string().contains(needle), "{line}: unexpected {err}");
+        }
+    }
+
     #[test]
     fn dead_domain_rule_payload_warns_lenient_errors_strict() {
         use crate::test_support::WarnCapture;

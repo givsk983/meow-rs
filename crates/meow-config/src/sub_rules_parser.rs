@@ -21,7 +21,7 @@ use meow_rules::sub_rule_cond::{parse_cond, SubRuleRef};
 use meow_rules::{ParserContext, RuleSet};
 use tracing::warn;
 
-use crate::rule_parser::{domain_payload_defect, parse_one_rule_or_subrule};
+use crate::rule_parser::{parse_one_rule_or_subrule, RuleStrictness};
 
 /// Resolved sub-rule blocks keyed by name.
 pub type SubRuleBlocks = HashMap<String, SubRuleBlock>;
@@ -47,6 +47,15 @@ pub fn parse_sub_rules(
     ctx: &ParserContext,
     strict: bool,
 ) -> Result<SubRuleBlocks, anyhow::Error> {
+    parse_sub_rules_with_strictness(raw, providers, ctx, RuleStrictness::from_strict(strict))
+}
+
+pub(crate) fn parse_sub_rules_with_strictness(
+    raw: &HashMap<String, Vec<String>>,
+    providers: &HashMap<String, Arc<dyn RuleSet>>,
+    ctx: &ParserContext,
+    strictness: RuleStrictness,
+) -> Result<SubRuleBlocks, anyhow::Error> {
     let references = build_reference_graph(raw)?;
     let order = topo_order_with_cycle_check(raw, &references)?;
 
@@ -68,9 +77,10 @@ pub fn parse_sub_rules(
             }
             let rule = parse_one_rule_or_subrule(line, providers, ctx, &resolved)
                 .map_err(|e| anyhow!("sub-rule '{block_name}': {e}"))?;
-            if let Some(reason) = domain_payload_defect(rule.as_ref()) {
+            let (defect, reject) = strictness.check_domain_defect(rule.as_ref());
+            if let Some(reason) = defect {
                 let message = format!("sub-rules '{block_name}': '{line}' has {reason}");
-                if strict {
+                if reject {
                     return Err(anyhow!("{message} (strict mode)"));
                 }
                 warn!("{message}");
@@ -372,6 +382,32 @@ mod tests {
     /// Dead and match-all domain payloads inside a block body are flagged
     /// by the same `domain_payload_defect` pass `rules:` uses (issue
     /// #869): lenient keeps the block and warns, strict fails the load.
+    #[test]
+    fn minclash_trial_sub_rules_strictness() {
+        use crate::test_support::WarnCapture;
+        let providers = HashMap::new();
+        let ctx = ParserContext::default();
+
+        let positive = raw(&[("a", &["DOMAIN-SUFFIX,smartdns链接全球.com,DIRECT"])]);
+        let cap = WarnCapture::start();
+        let blocks = parse_sub_rules_with_strictness(&positive, &providers, &ctx, RuleStrictness::Trial)
+            .expect("trial must allow positive dead domain inside sub-rules");
+        assert_eq!(blocks["a"].len(), 1);
+        assert!(cap.take().contains("dead domain payload"));
+        assert!(parse_sub_rules_with_strictness(&positive, &providers, &ctx, RuleStrictness::Strict).is_err());
+
+        for (line, needle) in [
+            ("NOT,((DOMAIN,x.com.)),DIRECT", "dead domain payload"),
+            ("DOMAIN-KEYWORD,,DIRECT", "matches every flow"),
+        ] {
+            let map = raw(&[("a", &[line])]);
+            let err = parse_sub_rules_with_strictness(&map, &providers, &ctx, RuleStrictness::Trial)
+                .err()
+                .unwrap_or_else(|| panic!("trial must reject {line} inside sub-rules"));
+            assert!(err.to_string().contains(needle), "{line}: unexpected {err}");
+        }
+    }
+
     #[test]
     fn domain_payload_defects_inside_block_warn_lenient_error_strict() {
         use crate::test_support::WarnCapture;
