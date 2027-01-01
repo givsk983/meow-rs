@@ -454,7 +454,10 @@ impl ProxyAdapter for DirectAdapter {
         meow_common::minclash_protection::check_outbound(self.adapter_type(), metadata)?;
         let dests = self.resolve_targets(metadata).await?;
         let stream = meow_common::connect_tcp_candidates(dests, |dest| async move {
-            apply_connect_timeout(meow_common::connect_tcp(dest), self.connect_timeout, dest)
+            let dial = meow_common::connect_tcp(dest);
+            #[cfg(target_os = "android")]
+            let dial = meow_common::android_direct::connect(dest, dial);
+            apply_connect_timeout(dial, self.connect_timeout, dest)
                 .await
                 .map_err(|error| error.into_io_error("direct candidate"))
         })

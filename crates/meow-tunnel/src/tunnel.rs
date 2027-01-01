@@ -430,6 +430,32 @@ impl TunnelInner {
     ///   `replaceDomain` clears the IP too; a snooped name and real
     ///   addresses keep their literal.
     #[cfg(target_os = "android")]
+    pub fn android_early_direct(&self, process: &str) -> bool {
+        // Stop at the first condition that could require SNI, an IP lookup,
+        // a provider or another predicate unavailable at SYN time.
+        match *self.mode.read() {
+            TunnelMode::Global => false,
+            TunnelMode::Direct => true,
+            TunnelMode::Rule => {
+                if !self.android_socket_ownership_enabled() { return false; }
+                let route = self.route.read();
+                let metadata = Metadata { process: process.into(), ..Default::default() };
+                for (i, rule) in route.rules.iter().enumerate() {
+                    if route.rule_stats.is_disabled(i) { continue; }
+                    if !matches!(rule.rule_type(), meow_common::RuleType::ProcessName) {
+                        return false;
+                    }
+                    if rule.match_metadata(&metadata, &meow_common::RuleMatchHelper) {
+                        return rule.adapter() == "DIRECT" && route.proxies.get("DIRECT")
+                            .is_some_and(|p| matches!(p.adapter_type(), meow_common::AdapterType::Direct));
+                    }
+                }
+                false
+            }
+        }
+    }
+
+    #[cfg(target_os = "android")]
     pub fn android_socket_ownership_enabled(&self) -> bool {
         self.process_policy.get() != ProcessLookupMode::Off
             || !meow_common::minclash_protection::policy().apps.is_empty()

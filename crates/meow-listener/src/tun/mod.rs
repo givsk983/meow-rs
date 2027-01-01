@@ -72,6 +72,8 @@ mod device;
 mod direct_udp;
 #[cfg(target_os = "android")]
 mod android_feedback;
+#[cfg(target_os = "android")]
+mod android_syn;
 mod dns;
 #[cfg(target_os = "windows")]
 mod local_dns;
@@ -1061,6 +1063,8 @@ impl TunListener {
             stack,
             system.as_ref().map(|s| Arc::clone(&s.nat)),
             direct_udp,
+            #[cfg(target_os = "android")]
+            self.route_override.is_none().then(|| (self.tunnel.clone(), used_addr6)),
         );
         tasks.push(&pump_in);
         tasks.push(&pump_out);

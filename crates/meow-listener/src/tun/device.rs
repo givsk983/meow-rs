@@ -59,6 +59,8 @@ pub(super) fn spawn_pumps(
     stack: NetStack,
     nat: Option<Arc<Nat>>,
     udp: Option<DirectUdp>,
+    #[cfg(target_os = "android")]
+    early: Option<(meow_tunnel::Tunnel, Option<std::net::Ipv6Addr>)>,
 ) -> (JoinHandle<io::Result<()>>, JoinHandle<io::Result<()>>) {
     let vnet = vnet_framing(&device);
     let (stack_sink, stack_stream) = stack.split();
@@ -70,6 +72,8 @@ pub(super) fn spawn_pumps(
         },
         nat,
         udp_in,
+        #[cfg(target_os = "android")]
+        early,
         vnet,
     ));
     let outbound = tokio::spawn(stack_to_device(
@@ -114,13 +118,53 @@ async fn device_to_stack(
     mut end: PumpEnd<Arc<TunDevice>, SplitSink<NetStack, Vec<u8>>>,
     nat: Option<Arc<Nat>>,
     udp: Option<mpsc::Sender<UdpPkt>>,
+    #[cfg(target_os = "android")]
+    early: Option<(meow_tunnel::Tunnel, Option<std::net::Ipv6Addr>)>,
     vnet: bool,
 ) -> io::Result<()> {
     let hdr_len = if vnet { vnet::HDR_LEN } else { 0 };
     // A virtio frame is the header plus up to 64 KiB.
     let mut buf = vec![0u8; hdr_len + PACKET_BUF + usize::from(vnet)];
+    #[cfg(target_os = "android")]
+    let mut checks = futures::stream::FuturesUnordered::new();
     loop {
+        #[cfg(not(target_os = "android"))]
         let n = end.device.device.recv(&mut buf).await?;
+        #[cfg(target_os = "android")]
+        let n = if checks.is_empty() {
+            end.device.device.recv(&mut buf).await?
+        } else {
+            tokio::select! {
+                result = checks.next() => {
+                    let (packet, epoch, dst, process): (Vec<u8>, u64, std::net::SocketAddr, Option<String>) = result.unwrap();
+                    if let (Some((tunnel, _)), Some(name)) = (&early, process) {
+                        if tunnel.inner().android_early_direct(&name)
+                            && meow_common::android_direct::reject_syn(epoch)
+                        {
+                            let error = super::android_syn::unreachable(&packet);
+                            if end.device.device.try_send(&error).ok() == Some(error.len()) {
+                                meow_common::android_direct::sent(epoch, dst);
+                                continue;
+                            }
+                        }
+                    }
+                    end.half.send(packet).await.map_err(io::Error::other)?;
+                    continue;
+                }
+                n = end.device.device.recv(&mut buf) => n?,
+            }
+        };
+        #[cfg(target_os = "android")]
+        if !vnet && nat.is_none() && checks.len() < 16 {
+            if let (Some((_, Some(local))), Some((src, dst))) = (&early, super::android_syn::syn(&buf[..n])) {
+                if src.ip() == std::net::IpAddr::V6(*local) && !super::android_webrtc::tcp_candidate(dst.port()) {
+                    if let Some(epoch) = meow_common::android_direct::syn_epoch(dst.ip()) {
+                        checks.push(super::android_syn::classify(buf[..n].to_vec(), src, dst, epoch));
+                        continue;
+                    }
+                }
+            }
+        }
         if n <= hdr_len {
             continue;
         }
