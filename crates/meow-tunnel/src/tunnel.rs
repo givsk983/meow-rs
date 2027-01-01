@@ -2571,7 +2571,13 @@ impl Tunnel {
             https,
             Some(&self.route_snapshot()),
         ));
-        let generation = self.advance_tcp_generation();
+        // MinClash: an app-scoped reload must not invalidate the routing setup
+        // of every other app's new connections. Hold the lock for ordering only.
+        let generation = if apps.is_some() {
+            self.inner.tcp_generation.write()
+        } else {
+            self.advance_tcp_generation()
+        };
         let closed = self
             .inner
             .stats
