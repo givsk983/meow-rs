@@ -9,6 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
+#[cfg(target_os = "android")]
+#[path = "android_recv.rs"]
+mod android_recv;
+
 pub struct DirectAdapter {
     /// `Direct` normally; `Compatible` for the built-in `COMPATIBLE`
     /// adapter (upstream `outbound.NewCompatible()` — a `*Direct` with the
@@ -334,7 +338,12 @@ impl ProxyPacketConn for DirectPacketConn {
     fn minclash_raw_udp(&self) -> bool { true }
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
-        self.socket.recv_from(buf).await.map_err(MeowError::Io)
+        #[cfg(target_os = "android")]
+        { std::future::poll_fn(|cx| android_recv::poll_recv(&self.socket, cx, buf)).await.map_err(MeowError::Io) }
+        #[cfg(not(target_os = "android"))]
+        {
+            self.socket.recv_from(buf).await.map_err(MeowError::Io)
+        }
     }
 
     async fn write_packet(&self, buf: &[u8], addr: &SocketAddr) -> Result<usize> {
@@ -373,11 +382,16 @@ impl PollPacketConn for DirectPacketConn {
         cx: &mut std::task::Context<'_>,
         buf: &mut [u8],
     ) -> std::task::Poll<Result<(usize, SocketAddr)>> {
-        let mut rb = tokio::io::ReadBuf::new(buf);
-        match self.socket.poll_recv_from(cx, &mut rb) {
-            std::task::Poll::Ready(Ok(src)) => std::task::Poll::Ready(Ok((rb.filled().len(), src))),
-            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowError::Io(e))),
-            std::task::Poll::Pending => std::task::Poll::Pending,
+        #[cfg(target_os = "android")]
+        { android_recv::poll_recv(&self.socket, cx, buf).map_err(MeowError::Io) }
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut rb = tokio::io::ReadBuf::new(buf);
+            match self.socket.poll_recv_from(cx, &mut rb) {
+                std::task::Poll::Ready(Ok(src)) => std::task::Poll::Ready(Ok((rb.filled().len(), src))),
+                std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(MeowError::Io(e))),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
         }
     }
 
@@ -501,6 +515,8 @@ impl ProxyAdapter for DirectAdapter {
                         continue;
                     }
                 };
+                #[cfg(target_os = "android")]
+                android_recv::enable(&socket, addr.ip().is_ipv4()).map_err(MeowError::Io)?;
                 match socket.connect(addr).await {
                     Ok(()) => {
                         // A chained QUIC transport can ride this
@@ -537,6 +553,8 @@ impl ProxyAdapter for DirectAdapter {
         let socket = meow_common::bind_udp_for_peer(peer)
             .await
             .map_err(MeowError::Io)?;
+        #[cfg(target_os = "android")]
+        android_recv::enable(&socket, peer.to_canonical().is_ipv4()).map_err(MeowError::Io)?;
         meow_common::enlarge_udp_recv_buffer(&socket);
         Ok(Box::new(DirectPacketConn {
             socket,
