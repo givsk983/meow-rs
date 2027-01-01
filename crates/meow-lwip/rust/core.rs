@@ -553,7 +553,8 @@ impl LwipCore {
         let (ingress_tx, ingress_rx) = tokio::sync::mpsc::channel(stack_buffer_size);
         let (egress_tx, egress_rx) = tokio::sync::mpsc::channel(stack_buffer_size);
         let (accept_tx, accept_rx) = tokio::sync::mpsc::channel(ACCEPT_QUEUE_CAP);
-        let (udp_in_tx, udp_in_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
+        let ingress = if cfg!(target_os = "android") { udp_buffer_size.max(128) } else { udp_buffer_size };
+        let (udp_in_tx, udp_in_rx) = tokio::sync::mpsc::channel(ingress);
         let (udp_out_tx, udp_out_rx) = tokio::sync::mpsc::channel(udp_buffer_size);
         let (done_tx, done_rx) = watch::channel(false);
 

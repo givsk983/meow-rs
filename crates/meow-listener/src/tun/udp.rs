@@ -487,9 +487,13 @@ pub(super) async fn run_udp(
                 debug!("tun UDP: application socket replaced, routing fresh flow");
             }
         }
-        let data = match flows.get(&key) {
+        let data = match current_entry {
             Some(entry) => {
                 entry.last_activity.store(activity_ms(), Ordering::Relaxed);
+                #[cfg(target_os = "android")]
+                if !entry.uplink.admit(entry.tx.capacity(), data.len()) && !entry.tx.is_closed() {
+                    continue;
+                }
                 match entry.tx.try_send(data) {
                     // Delivered — or queue full: the flow is alive but slow,
                     // so the datagram is dropped (UDP semantics).
@@ -537,6 +541,11 @@ pub(super) async fn run_udp(
             evict_for_admission(&mut flows, &mut flow_owners);
         }
 
+        #[cfg(target_os = "android")]
+        let uplink = super::android_udp::Uplink::default();
+        #[cfg(target_os = "android")]
+        let (tx, rx) = mpsc::channel(FLOW_QUEUE + super::android_udp::EXTRA);
+        #[cfg(not(target_os = "android"))]
         let (tx, rx) = mpsc::channel(FLOW_QUEUE);
         // Capture the flush watch BEFORE the datagram enters the queue:
         // the capture is the admission's linearization point. A reset
@@ -595,6 +604,10 @@ pub(super) async fn run_udp(
 /// Per-flow state handed to the spawned flow task.
 struct FlowSpec {
     flush: UdpFlushWatch,
+    #[cfg(target_os = "android")]
+    direct: Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(target_os = "android")]
+    grant: Arc<super::android_udp::Grant>,
     #[cfg(target_os = "android")]
     feedback: std::sync::Weak<super::TunDevice>,
     rx: mpsc::Receiver<Vec<u8>>,
@@ -857,6 +870,8 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         drop_held(&held);
         return Ok(());
     }
+    #[cfg(target_os = "android")]
+    direct.store(conn.minclash_raw_udp(), Ordering::Release);
 
     // Upstream replies are pumped by a dedicated reader task holding one
     // persistent buffer: reads are never cancelled, so a stream-framed
@@ -942,12 +957,41 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                         // expiry, flush and a dead reply reader can cancel
                         // a blocked write (PR #893 pattern: write_packet
                         // must not park the flow's termination signals).
-                        let write_result = tokio::select! {
+                        #[cfg(target_os = "android")]
+                        let (data, immediate) = {
+                            // Amortize timer and select setup over a short run of
+                            // successful, immediately writable raw datagrams.
+                            // Never prefetch a second packet during a blocked write.
+                            let mut current = data;
+                            let mut remaining = 7;
+                            loop {
+                                grant.drained(rx.capacity());
+                                if flush.is_flushed() { break 'flow Ok(()); }
+                                let result = conn.minclash_try_write(&current, &dst_addr);
+                                if !matches!(&result, Some(Ok(n)) if *n == current.len()) {
+                                    if remaining < 7 {
+                                        idle.as_mut().reset(next_deadline(udp_timeout));
+                                    }
+                                    break (current, result);
+                                }
+                                if remaining == 0 || !up_rx.is_empty() || up_rx.is_closed() || rx.is_closed() {
+                                    break (current, result);
+                                }
+                                let Ok(next) = rx.try_recv() else { break (current, result); };
+                                current = next;
+                                remaining -= 1;
+                            }
+                        };
+                        #[cfg(not(target_os = "android"))]
+                        let immediate = None;
+                        let write_result = if let Some(result) = immediate {
+                            result
+                        } else { tokio::select! {
                             () = &mut idle => break Ok(()), // idle-timeout during write
                             () = flush.flushed() => break Ok(()), // flush during write
                             done = reply_task.join_next() => break Err(reply_reader_exit(done)),
                             r = conn.write_packet(&data, &dst_addr) => r,
-                        };
+                        }};
                         match write_result {
                             Ok(n) if n == data.len() => {
                                 idle.as_mut().reset(next_deadline(udp_timeout));

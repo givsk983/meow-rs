@@ -154,6 +154,15 @@ impl CountedPacketConn {
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
     #[cfg(target_os = "android")]
+    fn minclash_try_write(&self, buf: &[u8], addr: &SocketAddr) -> Option<meow_common::Result<usize>> {
+        let result = self.conn.minclash_try_write(buf, addr)?;
+        if let Ok(n) = &result {
+            self.stats.record_upload(&self.counters, *n as Int);
+        }
+        Some(result)
+    }
+
+    #[cfg(target_os = "android")]
     fn minclash_raw_udp(&self) -> bool { self.conn.minclash_raw_udp() }
 
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {

@@ -690,6 +690,25 @@ struct DirectUdpBound {
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
     #[cfg(target_os = "android")]
+    fn minclash_try_write(&self, buf: &[u8], addr: &SocketAddr) -> Option<meow_common::Result<usize>> {
+        // Multi-candidate sessions keep first-send fallback on the async path.
+        let Self::Single { socket, bound, local_guard } = self else {
+            return None;
+        };
+        // Same destination and guard as `write_packet`: pinned sockets stay
+        // unconnected so replies from a second endpoint remain readable.
+        let dest = bound.unwrap_or_else(|| meow_common::canonical_socket_addr(*addr));
+        if let Some(reason) = local_guard.check(dest.ip()) {
+            return Some(Err(reason.udp_send_error()));
+        }
+        let result = socket.try_send_to(buf, dest);
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            other => Some(other.map_err(MeowError::Io)),
+        }
+    }
+
+    #[cfg(target_os = "android")]
     fn minclash_raw_udp(&self) -> bool { true }
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
