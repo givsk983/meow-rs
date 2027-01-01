@@ -100,7 +100,7 @@ pub(super) const DIRECT_QUEUE: usize = 1024;
 pub(super) const DIRECT_REPLY_QUEUE: usize = REPLY_QUEUE;
 
 /// `(client source, packet destination)` — the flow-table key.
-type FlowKey = (SocketAddr, SocketAddr);
+type FlowKey = (SocketAddr, SocketAddr, Option<u32>);
 type FlowOwners = HashMap<tokio::task::Id, (FlowKey, Arc<AtomicU64>)>;
 
 fn reap_flow(flows: &mut FlowTable, owners: &mut FlowOwners, id: tokio::task::Id) {
@@ -133,6 +133,10 @@ fn activity_ms() -> u64 {
 /// mid-stream) must not look idle to the LRU eviction at `MAX_FLOWS`.
 /// A reply dropped on a full queue does not stamp.
 struct FlowEntry {
+    #[cfg(target_os = "android")]
+    uplink: super::android_udp::Uplink,
+    #[cfg(target_os = "android")]
+    android_socket: Option<(Option<u64>, tokio::task::AbortHandle)>,
     tx: mpsc::Sender<Vec<u8>>,
     last_activity: Arc<AtomicU64>,
     /// Owning task's id — every entry removal must also drop this slot
@@ -261,8 +265,19 @@ pub(super) async fn run_udp(
     let hijack_permits = Arc::new(tokio::sync::Semaphore::new(HIJACK_IN_FLIGHT));
     let hijack_dropped = Arc::new(AtomicU64::new(0));
 
+    #[cfg(target_os = "android")]
+    let mut burst = super::android_udp::Burst::default();
     loop {
-        let packet = tokio::select! {
+        #[cfg(target_os = "android")]
+        let ready = burst.pop();
+        #[cfg(not(target_os = "android"))]
+        let ready: Option<(UdpPkt, ())> = None;
+        // Already checked datagrams need no additional JoinSet poll. The
+        // bounded burst ends before reading another socket-table snapshot.
+        let (packet, checked) = if let Some((packet, owner)) = ready {
+            (Some(packet), Some(owner))
+        } else {
+            let packet = tokio::select! {
             packet = incoming.next() => packet,
             done = tasks.join_next_with_id(), if !tasks.is_empty() => {
                 let id = match done {
@@ -289,6 +304,8 @@ pub(super) async fn run_udp(
                 // finished task records accumulate for the listener lifetime.
                 continue;
             }
+            };
+            (packet, None)
         };
         let Some((data, src, dst)) = packet else {
             break;
@@ -302,7 +319,43 @@ pub(super) async fn run_udp(
             debug!("tun UDP: dropping datagram forged from NAT peer {src} -> {dst}");
             continue;
         }
-        if dns_hijack && dst.port() == 53 {
+        let hijack = dns_hijack && dst.port() == 53;
+        if !hijack && is_looping_dst(dst.ip(), tun_net) {
+            debug!("tun UDP: dropping non-routable dst {dst} (from {src})");
+            continue;
+        }
+        #[cfg(target_os = "android")]
+        let flow_owner = {
+            use super::{android_owner, android_webrtc};
+            // Apply to every candidate, including packets on established UDP flows.
+            let filter = android_webrtc::udp_candidate(dst.port(), &data);
+            let owns_flow = !hijack && tunnel.inner().android_socket_ownership_enabled();
+            if filter || owns_flow {
+                let owner = if let Some(owner) = checked {
+                    owner
+                } else {
+                    let endpoints = burst.drain_ready(src, dst, || incoming.next().now_or_never().flatten());
+                    if endpoints.is_empty() {
+                        burst.checked(android_owner::lookup(Network::Udp, src, dst).await)
+                    } else {
+                        burst.checked_batch(android_owner::lookup_udp(endpoints).await)
+                    }
+                };
+                if filter && owner.and_then(|owner| android_owner::package_name(owner.uid))
+                    .is_some_and(|package| android_webrtc::blocks_package(&package))
+                {
+                    continue;
+                }
+                owner.filter(|_| owns_flow)
+            } else {
+                None
+            }
+        };
+        #[cfg(target_os = "android")]
+        let uid = flow_owner.map(|owner| owner.uid);
+        #[cfg(not(target_os = "android"))]
+        let uid = None;
+        if hijack {
             let resolver = tunnel.resolver();
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
@@ -383,11 +436,6 @@ pub(super) async fn run_udp(
             continue;
         }
 
-        if is_looping_dst(dst.ip(), tun_net) {
-            debug!("tun UDP: dropping non-routable dst {dst} (from {src})");
-            continue;
-        }
-
         sweep_countdown -= 1;
         if sweep_countdown == 0 {
             sweep_countdown = SWEEP_INTERVAL;
@@ -407,7 +455,25 @@ pub(super) async fn run_udp(
             });
         }
 
-        let key = (src, dst);
+        #[cfg(target_os = "android")]
+        if uid.is_none() && !meow_common::minclash_protection::policy().apps.is_empty() {
+            continue;
+        }
+        let key = (src, dst, uid);
+        #[cfg(target_os = "android")]
+        let inode = flow_owner.and_then(|owner| owner.inode);
+        let mut current_entry = flows.map.get_mut(&key);
+        #[cfg(target_os = "android")]
+        if let Some((old, task)) = current_entry.as_deref_mut().and_then(|entry| entry.android_socket.as_mut()) {
+            if super::android_udp::replaced(old, inode) {
+                // Stop the old relay instead of letting it drain queued writes.
+                task.abort();
+                flow_owners.remove(&task.id());
+                current_entry = None;
+                flows.remove(&key);
+                debug!("tun UDP: application socket replaced, routing fresh flow");
+            }
+        }
         let data = match flows.get(&key) {
             Some(entry) => {
                 entry.last_activity.store(activity_ms(), Ordering::Relaxed);
@@ -482,6 +548,10 @@ pub(super) async fn run_udp(
                 tx,
                 last_activity: Arc::clone(&identity),
                 task_id: Some(task_id),
+                #[cfg(target_os = "android")]
+                android_socket: Some((inode, task)),
+                #[cfg(target_os = "android")]
+                uplink,
             },
         );
         flow_owners.insert(task_id, (key, identity));
@@ -558,7 +628,7 @@ fn evict_for_admission(flows: &mut FlowTable, owners: &mut FlowOwners) {
 }
 
 async fn flow_task(tunnel: Tunnel, spec: FlowSpec) {
-    let (src, dst) = spec.key;
+    let (src, dst, _) = spec.key;
     if let Err(e) = relay_flow(&tunnel, spec).await {
         debug!("tun UDP {src} -> {dst}: {e}");
     }
@@ -586,7 +656,7 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
     let FlowSpec {
         mut rx,
         reply_tx,
-        key: (src, dst),
+        key: (src, dst, uid),
         udp_timeout,
         in_name,
         last_activity,
@@ -604,8 +674,13 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
         dst_ip: Some(dst.ip()),
         dst_port: dst.port(),
         in_name: in_name.into(),
+        uid,
         ..Default::default()
     };
+    #[cfg(target_os = "android")]
+    if !super::android_owner::apply(&mut metadata, uid) {
+        return Err("MINCLASH_ORIGIN_UNKNOWN".into());
+    }
     // A named entry's `proxy`/`rule` override stamps before sniffing and
     // routing, as on every socket listener (upstream's `Additions`).
     if let Some(ov) = &route_override {
@@ -821,6 +896,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                         data.len()
                     ));
                 }
+                #[cfg(target_os = "android")]
+                Err(e) if super::android_udp::packet_error(conn.minclash_raw_udp(), &e) => {
+                    debug!("tun UDP: dropping failed datagram, keeping socket: {e}");
+                }
                 Err(e) => {
                     break 'flow Err(format!("upstream write {dst_addr}: {e}"));
                 }
@@ -853,6 +932,10 @@ async fn relay_flow(tunnel: &Tunnel, spec: FlowSpec) -> Result<(), String> {
                                     "upstream write {dst_addr}: short write {n}/{}",
                                     data.len()
                                 ));
+                            }
+                            #[cfg(target_os = "android")]
+                            Err(e) if super::android_udp::packet_error(conn.minclash_raw_udp(), &e) => {
+                                debug!("tun UDP: dropping failed datagram, keeping socket: {e}");
                             }
                             Err(e) => {
                                 break Err(format!("upstream write {dst_addr}: {e}"));
@@ -954,11 +1037,15 @@ mod tests {
             let src: SocketAddr = ([10, 0, 0, 1], 10000 + i as u16).into();
             let dst: SocketAddr = ([8, 8, 8, 8], 53).into();
             flows.insert(
-                (src, dst),
+                (src, dst, None),
                 FlowEntry {
                     tx,
                     last_activity: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(i as u64)),
                     task_id: None,
+                    #[cfg(target_os = "android")]
+                    android_socket: None,
+                    #[cfg(target_os = "android")]
+                    uplink: Default::default(),
                 },
             );
         }
@@ -976,7 +1063,7 @@ mod tests {
     fn evict_for_admission_evicts_least_recently_active() {
         let (mut flows, _keepers) = seeded_table(MAX_FLOWS, 0);
         // seeded_table stamps index 0 as least-recently-active.
-        let oldest_key: super::FlowKey = (([10, 0, 0, 1], 10000).into(), ([8, 8, 8, 8], 53).into());
+        let oldest_key: super::FlowKey = (([10, 0, 0, 1], 10000).into(), ([8, 8, 8, 8], 53).into(), None);
         evict_for_admission(&mut flows, &mut super::FlowOwners::new());
         assert_eq!(flows.len(), MAX_FLOWS - 1);
         assert!(
@@ -989,7 +1076,7 @@ mod tests {
         // to the next-oldest — below cap this assertion would be vacuous.
         let (mut flows, _keepers) = seeded_table(MAX_FLOWS, 0);
         let next_oldest_key: super::FlowKey =
-            (([10, 0, 0, 1], 10001).into(), ([8, 8, 8, 8], 53).into());
+            (([10, 0, 0, 1], 10001).into(), ([8, 8, 8, 8], 53).into(), None);
         flows
             .get(&oldest_key)
             .unwrap()
@@ -1178,6 +1265,7 @@ mod tests {
                     key: (
                         "127.0.0.1:12345".parse().unwrap(),
                         ([127, 0, 0, 1], port).into(),
+                        None,
                     ),
                     udp_timeout: std::time::Duration::from_millis(100),
                     in_name: "tun".to_string(),
@@ -1380,7 +1468,7 @@ mod cleanup_tests {
         let spec = FlowSpec {
             rx,
             reply_tx,
-            key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into()),
+            key: (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into(), None),
             udp_timeout: Duration::from_secs(60),
             in_name: "tun".into(),
             last_activity: Arc::new(AtomicU64::new(0)),
@@ -1402,7 +1490,7 @@ mod cleanup_tests {
             let gauge = Arc::new(AtomicUsize::new(0));
             let mut flows = FlowTable::new(Arc::clone(&gauge));
             let mut owners = FlowOwners::new();
-            let key = (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into());
+            let key = (([10, 0, 0, 2], 12345).into(), ([192, 0, 2, 1], 443).into(), None);
             let old = Arc::new(AtomicU64::new(0));
             let fresh = Arc::new(AtomicU64::new(0));
             let mut tasks = tokio::task::JoinSet::new();
@@ -1419,6 +1507,10 @@ mod cleanup_tests {
                     tx,
                     last_activity: Arc::clone(&fresh),
                     task_id: Some(id),
+                    #[cfg(target_os = "android")]
+                    android_socket: None,
+                    #[cfg(target_os = "android")]
+                    uplink: Default::default(),
                 },
             );
             let completed = match tasks.join_next_with_id().await.unwrap() {
