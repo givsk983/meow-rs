@@ -169,6 +169,12 @@ pub fn effective_disallow_inbound_private(raw: Option<bool>) -> bool {
 }
 
 pub fn effective_rule_strict(raw_strict: Option<bool>) -> bool {
+    // MinClash: a skipped rule can send traffic through a different outlet, so
+    // the Android module keeps malformed rules fatal even under `strict: false`.
+    #[cfg(target_os = "android")]
+    if module_trial::enabled() {
+        return true;
+    }
     raw_strict.unwrap_or(true)
 }
 
@@ -1229,6 +1235,33 @@ pub fn parse_tun_config(
         });
     };
 
+    #[cfg(target_os = "android")]
+    let managed;
+    #[cfg(target_os = "android")]
+    let r = if module_trial::enabled() {
+        managed = module_trial::tun_for_supervisor(r)?;
+        &managed
+    } else {
+        r
+    };
+
+    #[cfg(target_os = "android")]
+    if r.enable {
+        for (name, value) in [
+            ("strict-route", &r.strict_route),
+            ("auto-detect-interface", &r.auto_detect_interface),
+            ("auto-redirect", &r.auto_redirect),
+            ("route-address", &r.route_address),
+            ("route-exclude-address", &r.route_exclude_address),
+            ("include-uid", &r.include_uid),
+            ("exclude-uid", &r.exclude_uid),
+        ] {
+            if value.as_ref().is_some_and(|value| value != &serde_json::Value::Bool(false)) {
+                anyhow::bail!("tun.{name}: Android Root TUN delegates policy to its supervisor");
+            }
+        }
+    }
+
     for (name, val) in [
         ("strict-route", &r.strict_route),
         ("auto-detect-interface", &r.auto_detect_interface),
@@ -1293,6 +1326,9 @@ pub fn parse_tun_config(
     });
 
     let (auto_route, route_mode) = parse_auto_route(r)?;
+    if cfg!(target_os = "android") && r.enable && auto_route {
+        anyhow::bail!("Android Root TUN requires auto-route: false and supervisor-managed routes");
+    }
     let global = auto_route && route_mode == TunRouteMode::Global;
 
     let outbound_interface = raw_outbound_interface(r);
@@ -1306,13 +1342,14 @@ pub fn parse_tun_config(
     let outbound_interface = outbound_interface.filter(|_| global);
 
     let inet6_address = parse_inet6_address("tun.inet6-address", r.inet6_address.as_ref())?;
-    if inet6_address.is_some() && !global {
+    let supports_ipv6 = global || cfg!(target_os = "android");
+    if inet6_address.is_some() && !supports_ipv6 {
         warn!(
             "tun.inet6-address: only used when auto-route captures all traffic \
              ('auto-route: true'); ignored (the device stays IPv4-only)"
         );
     }
-    let inet6_address = inet6_address.filter(|_| global);
+    let inet6_address = inet6_address.filter(|_| supports_ipv6);
 
     Ok(TunConfig {
         enable: r.enable,
