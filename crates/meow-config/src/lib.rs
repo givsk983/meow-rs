@@ -1808,6 +1808,19 @@ pub fn is_offline_validate() -> bool {
     OFFLINE_VALIDATE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// `-t` rejects an unusable static leaf unless the Android module trial binds
+/// it to an unavailable placeholder, matching what the real start will do.
+fn offline_validate_rejects_static_leaf() -> bool {
+    // MinClash: the App imports subscriptions with nodes the core cannot use
+    // (for example SSR or TUIC) and expects them to stay bound as unavailable
+    // names. Rejecting them in `-t` would fail the whole subscription.
+    #[cfg(target_os = "android")]
+    if module_trial::enabled() {
+        return false;
+    }
+    is_offline_validate()
+}
+
 /// Max wait (ms) for uncached provider fetches; `u64::MAX` waits indefinitely.
 static PROVIDER_FETCH_DEADLINE_MS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(u64::MAX);
@@ -2929,7 +2942,7 @@ fn parse_dialered_leaf(
         err: &proxy_parser::StaticProxyError,
     ) -> anyhow::Result<Option<(Arc<dyn Proxy>, bool)>> {
         let msg = err.message();
-        if crate::is_offline_validate() {
+        if crate::offline_validate_rejects_static_leaf() {
             return Err(static_leaf_terminal_error(index, name, raw_proxy, msg));
         }
         if proxies.contains_key(key) {
@@ -3284,7 +3297,7 @@ fn insert_parsed_leaves_with_edges(
                 }
                 // Bindable terminal failures keep a dead placeholder (never silently drop); `-t` still rejects.
                 Err(e) => {
-                    if crate::is_offline_validate() {
+                    if crate::offline_validate_rejects_static_leaf() {
                         return Err(static_leaf_terminal_error(
                             index,
                             leaf_name,
