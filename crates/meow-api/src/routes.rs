@@ -4493,7 +4493,7 @@ enum RouteInstall {
     KeepTrackedTcp,
     /// `reload_routing` — cancels tracked TCP and may install `mode`
     /// (the `PUT /configs` cold path).
-    CancelTrackedTcp { mode: Option<TunnelMode> },
+    CancelTrackedTcp { mode: Option<TunnelMode>, apps: Option<std::collections::HashSet<String>> },
 }
 
 /// What a [`swap_config_and_reconcile_tun`] call settled.
@@ -4949,8 +4949,9 @@ async fn swap_config_and_reconcile_tun(
                     );
                     0
                 }
-                RouteInstall::CancelTrackedTcp { mode } => {
-                    let n = state.tunnel.reload_routing(
+                RouteInstall::CancelTrackedTcp { mode, apps } => {
+                    let n = state.tunnel.reload_routing_for_apps(
+                        apps.as_ref(),
                         routing.proxies,
                         routing.rules,
                         routing.sub_rules,
@@ -5150,6 +5151,9 @@ struct PutConfigsBody {
     path: Option<String>,
     payload: Option<String>,
 }
+
+#[path = "android_reload.rs"]
+mod android_reload;
 
 async fn put_configs(
     State(state): State<Arc<AppState>>,
@@ -6135,7 +6139,12 @@ async fn put_configs(
             store_selected: meow_config::resolve_profile(&raw_config).store_selected,
             strict: raw_config.strict.unwrap_or(false),
             raw_proxy_providers: raw_config.proxy_providers.clone(),
-            install: RouteInstall::CancelTrackedTcp { mode },
+            install: RouteInstall::CancelTrackedTcp {
+                mode,
+                apps: if minclash_module_trial() && !force && mode.is_none_or(|m| m == state.tunnel.mode()) {
+                    android_reload::affected(&state.raw_config.read(), &raw_config)
+                } else { None },
+            },
         }),
         dns,
     };

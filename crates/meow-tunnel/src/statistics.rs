@@ -946,11 +946,29 @@ impl Statistics {
         &self,
         should_close: impl Fn(Option<&str>) -> bool,
     ) -> usize {
+        self.close_connections_for_apps(None, should_close)
+    }
+
+    pub(crate) fn close_connections_for_apps(
+        &self,
+        apps: Option<&std::collections::HashSet<String>>,
+        should_close: impl Fn(Option<&str>) -> bool,
+    ) -> usize {
+        if apps.is_some_and(|names| names.is_empty()) { return 0; }
+        // Headless entries lack attribution and still take the cold path.
         let mut closed = 0;
         // Signal and remove under the same shard lock. A separate iteration
         // followed by clear could erase newly inserted, unsignalled entries.
         let mut noted = Vec::new();
         self.connections.retain(|_, info| {
+            if let Some(names) = apps {
+                let meta = &info.metadata;
+                if !meta.process.is_empty() {
+                    if !names.contains(&meta.process.to_ascii_lowercase()) { return true; }
+                } else if meta.uid.is_some_and(|uid| uid < 10000) {
+                    return true;
+                }
+            }
             if !should_close(info.chains.first().map(std::convert::AsRef::as_ref)) {
                 return true;
             }
