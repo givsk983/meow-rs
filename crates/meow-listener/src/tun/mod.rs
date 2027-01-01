@@ -82,6 +82,10 @@ mod outbound_binding;
 mod policy_route;
 #[cfg(target_os = "android")]
 mod android_owner;
+#[cfg(target_os = "android")]
+mod private_dns;
+#[cfg(target_os = "android")]
+pub mod system_dns;
 
 #[cfg(target_os = "android")]
 async fn attach_android_owner(tunnel: &Tunnel, metadata: &mut Metadata, src: SocketAddr, dst: SocketAddr) -> bool {
@@ -1269,12 +1273,16 @@ impl TunListener {
                                         pos: 0,
                                         inner: stream,
                                     };
-                                    if let Err(e) = meow_dns::server::serve_tcp_stream(
+                                    #[cfg(not(target_os = "android"))]
+                                    let dns_result = meow_dns::server::serve_tcp_stream(
                                         stream,
                                         tunnel.resolver_slot(),
                                         dns_budget,
                                     )
-                                    .await
+                                    .await;
+                                    #[cfg(target_os = "android")]
+                                    let dns_result = private_dns::serve_tcp(stream, &tunnel, src, dst, dns_budget).await;
+                                    if let Err(e) = dns_result
                                     {
                                         debug!("tun TCP DNS: {src} -> {dst}: {e}");
                                     }
@@ -1346,12 +1354,16 @@ impl TunListener {
                             }
                             let _permit = permit;
                             if tcp_dns_hijack && dst.port() == 53 {
-                                if let Err(e) = meow_dns::server::serve_tcp_stream(
+                                #[cfg(not(target_os = "android"))]
+                                let dns_result = meow_dns::server::serve_tcp_stream(
                                     stream,
                                     tunnel.resolver_slot(),
                                     dns_budget,
                                 )
-                                .await
+                                .await;
+                                #[cfg(target_os = "android")]
+                                let dns_result = private_dns::serve_tcp(stream, &tunnel, src, dst, dns_budget).await;
+                                if let Err(e) = dns_result
                                 {
                                     debug!("tun TCP DNS: {src} -> {dst}: {e}");
                                 }

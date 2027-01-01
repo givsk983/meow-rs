@@ -713,6 +713,8 @@ async fn parse_dns_with_system_hosts(
         resolver.set_direct_resolver(direct);
     }
 
+    #[cfg(target_os = "android")]
+    { resolver.private_apps = dns.minclash_private_apps.clone(); }
     let resolver = Arc::new(resolver);
     Ok(DnsConfig {
         resolver_slot: meow_dns::new_resolver_slot(Arc::clone(&resolver)),

@@ -1274,6 +1274,8 @@ impl RawNftset {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(rename_all = "kebab-case")]
 pub struct RawDns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minclash_private_apps: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]

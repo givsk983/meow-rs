@@ -500,6 +500,8 @@ pub struct Resolver {
     tailscale_registry: parking_lot::RwLock<Arc<meow_common::TailscaleRegistry>>,
     #[cfg(target_os = "android")]
     minclash_bootstrap: bool,
+    #[cfg(target_os = "android")]
+    pub private_apps: Option<Vec<String>>,
 }
 
 impl Resolver {
@@ -1262,6 +1264,8 @@ impl Resolver {
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         }
     }
 
@@ -1292,6 +1296,8 @@ impl Resolver {
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         }
     }
 
@@ -1329,6 +1335,8 @@ impl Resolver {
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         }
     }
 
@@ -1641,6 +1649,8 @@ impl Resolver {
             tailscale_registry: parking_lot::RwLock::new(meow_common::active_tailscale_registry()),
             #[cfg(target_os = "android")]
             minclash_bootstrap: false,
+            #[cfg(target_os = "android")]
+            private_apps: None,
         })
     }
 

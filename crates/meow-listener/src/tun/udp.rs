@@ -364,6 +364,29 @@ pub(super) async fn run_udp(
         let uid = None;
         if hijack {
             let resolver = tunnel.resolver();
+            #[cfg(target_os = "android")]
+            if resolver.private_apps.is_some() {
+                let owner = match checked.flatten() {
+                    Some(owner) => Some(owner),
+                    None => super::android_owner::lookup(Network::Udp, src, dst).await,
+                };
+                let uid = owner.map(|o| o.uid);
+                if let Some(path) = super::private_dns::route(&tunnel, uid) {
+                    let Ok(permit) = Arc::clone(&hijack_permits).try_acquire_owned() else {
+                        note_hijack_drop(&hijack_dropped);
+                        continue;
+                    };
+                    let reply_tx = reply_tx.clone();
+                    let tunnel = tunnel.clone();
+                    tasks.spawn(async move {
+                        let _permit = permit;
+                        if let Some(response) = super::private_dns::answer(&tunnel, path, &data).await {
+                            let _ = reply_tx.try_send((response, dst, src));
+                        }
+                    });
+                    continue;
+                }
+            }
             debug!(
                 "tun dns-hijack: recv {} bytes from {src} to {dst} | {}",
                 data.len(),

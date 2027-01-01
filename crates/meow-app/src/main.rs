@@ -1276,6 +1276,8 @@ async fn run(
             meow_app::memory_reclaim::ScavengerPolicy::default(),
         )
     });
+    #[cfg(all(target_os = "android", feature = "listener-tun"))]
+    meow_listener::tun::system_dns::start(tunnel.clone());
 
     if let Some(cell) = &config.dns.respect_rules_cell {
         meow_tunnel::rules_dialer::publish(

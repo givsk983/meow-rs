@@ -1501,6 +1501,28 @@ impl DnsClient {
         self.query_parsed(Query::query(parsed, record_type)).await
     }
 
+    #[cfg(target_os = "android")]
+    pub fn system_reply(bytes: &[u8]) -> Option<Vec<u8>> {
+        let mut reply = Message::from_bytes(bytes).ok()?;
+        for record in reply.answers.iter_mut().chain(&mut reply.authorities).chain(&mut reply.additionals) {
+            record.ttl = 0;
+        }
+        reply.to_bytes().ok()
+    }
+
+    #[cfg(target_os = "android")]
+    pub async fn private_wire(proxy: DnsProxy, wire: &[u8]) -> Option<Vec<u8>> {
+        let request = Message::from_bytes(wire).ok()?;
+        let [question] = request.queries.as_slice() else { return None };
+        if request.metadata.message_type != MessageType::Query || request.metadata.op_code != OpCode::Query {
+            return None;
+        }
+        let expected = ExpectedResponse { id: request.metadata.id, query: question.clone() };
+        let client = Self::doh("1.1.1.1:443".parse().ok()?, "1.1.1.1", "/dns-query").with_proxy(proxy);
+        let reply = tokio::time::timeout(Duration::from_secs(5), client.exchange(wire, &expected)).await.ok()?.ok()?;
+        reply.to_bytes().ok()
+    }
+
     async fn query_parsed(&self, query: Query) -> Result<Message, ClientError> {
         let id: u16 = rand::random();
         let mut msg = Message::new(id, MessageType::Query, OpCode::Query);
