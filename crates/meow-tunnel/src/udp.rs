@@ -153,6 +153,9 @@ impl CountedPacketConn {
 
 #[async_trait::async_trait]
 impl ProxyPacketConn for CountedPacketConn {
+    #[cfg(target_os = "android")]
+    fn minclash_raw_udp(&self) -> bool { self.conn.minclash_raw_udp() }
+
     async fn read_packet(&self, buf: &mut [u8]) -> meow_common::Result<(usize, SocketAddr)> {
         let (n, from) = self.until_closed(self.conn.read_packet(buf)).await?;
         self.stats.record_download(&self.counters, n as Int);
