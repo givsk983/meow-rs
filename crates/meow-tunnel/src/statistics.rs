@@ -84,6 +84,8 @@ pub struct ConnCounters {
     notes: Option<ConnNotes>,
     /// The leaf proxy's totals (`chains[0]`), bumped alongside these.
     proxy: Option<Arc<ProxyTraffic>>,
+    #[cfg(target_os = "android")]
+    minclash_app: Option<Arc<ProxyTraffic>>,
     /// Where the traffic ledger files this flow, while it records.
     ledger: Option<LedgerTag>,
 }
@@ -242,6 +244,7 @@ impl ConnCounters {
         notes: Option<ConnNotes>,
         proxy: Option<Arc<ProxyTraffic>>,
         metadata: &Metadata,
+        #[cfg(target_os = "android")] minclash_app: Option<Arc<ProxyTraffic>>,
         udp: bool,
         route: impl FnOnce() -> Option<Route>,
         policy: &Arc<ProcessLookupPolicy>,
@@ -256,6 +259,8 @@ impl ConnCounters {
             notes,
             proxy,
             ledger,
+            #[cfg(target_os = "android")]
+            minclash_app,
         });
         // A connection whose app is known is a request now.
         counters.settle_ledger();
@@ -474,6 +479,8 @@ pub struct Statistics {
     /// so a proxy a reload removed still shows what it carried. Empty while
     /// headless, which keeps only the totals.
     proxy_traffic: DashMap<Arc<str>, Arc<ProxyTraffic>>,
+    #[cfg(target_os = "android")]
+    minclash_apps: Mutex<BTreeMap<i64, Arc<ProxyTraffic>>>,
     /// Live UDP flows the traffic ledger files, by counters address, so a
     /// settle reaches them as it reaches the connections.
     udp_flows: DashMap<usize, Arc<ConnCounters>>,
@@ -544,6 +551,8 @@ impl Statistics {
             recently_closed: Mutex::new(VecDeque::new()),
             rule_match: Arc::new(RuleMatchCounters::new()),
             proxy_traffic: DashMap::new(),
+            #[cfg(target_os = "android")]
+            minclash_apps: Mutex::new(BTreeMap::from([(-1, Arc::new(ProxyTraffic::default()))])),
             udp_flows: DashMap::new(),
             ledger_names: DashMap::new(),
             process_policy: Mutex::new(Arc::new(ProcessLookupPolicy::default())),
@@ -576,12 +585,20 @@ impl Statistics {
     /// [`Self::connection_counters`] (or `ConnectionGuard::counters`).
     pub fn record_upload(&self, counters: &ConnCounters, n: Int) {
         counters.upload.fetch_add(n, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        if let Some(app) = &counters.minclash_app {
+            app.add_upload(n);
+        }
         self.record_packet_upload(counters.proxy.as_deref(), n);
     }
 
     /// See [`Self::record_upload`].
     pub fn record_download(&self, counters: &ConnCounters, n: Int) {
         counters.download.fetch_add(n, Ordering::Relaxed);
+        #[cfg(target_os = "android")]
+        if let Some(app) = &counters.minclash_app {
+            app.add_download(n);
+        }
         self.record_packet_download(counters.proxy.as_deref(), n);
     }
 
@@ -605,6 +622,30 @@ impl Statistics {
     /// `proxy`'s totals, created on its first flow; `None` while headless.
     /// Setup path (once per connection or UDP flow), never per chunk: a
     /// proxy seen before costs a lookup and a refcount, no allocation.
+    #[cfg(target_os = "android")]
+    fn minclash_app_counter(&self, metadata: &Metadata) -> Option<Arc<ProxyTraffic>> {
+        if metadata.conn_type != meow_common::ConnType::Tun {
+            return None;
+        }
+        let uid = metadata.uid.filter(|uid| (1..=i32::MAX as u32).contains(uid)).map_or(-1, i64::from);
+        let mut apps = self.minclash_apps.lock();
+        if let Some(counter) = apps.get(&uid) {
+            return Some(Arc::clone(counter));
+        }
+        if apps.len() > 512 {
+            return apps.get(&-1).cloned();
+        }
+        Some(Arc::clone(apps.entry(uid).or_default()))
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn minclash_app_totals(&self) -> BTreeMap<i64, (Int, Int)> {
+        self.minclash_apps.lock().iter().filter_map(|(&uid, counter)| {
+            let totals = (counter.upload_bytes(), counter.download_bytes());
+            (totals != (0, 0)).then_some((uid, totals))
+        }).collect()
+    }
+
     pub fn proxy_counters(&self, proxy: &str) -> Option<Arc<ProxyTraffic>> {
         if self.is_headless() {
             return None;
@@ -653,6 +694,8 @@ impl Statistics {
             None,
             proxy,
             metadata,
+            #[cfg(target_os = "android")]
+            self.minclash_app_counter(metadata),
             true,
             || Some(self.route(self.proxy_name(leaf), via())),
             &self.process_policy(),
@@ -751,6 +794,8 @@ impl Statistics {
             notes,
             chains.first().and_then(|leaf| self.proxy_counters(leaf)),
             &metadata,
+            #[cfg(target_os = "android")]
+            self.minclash_app_counter(&metadata),
             false,
             || Some(self.route(Arc::clone(chains.first()?), via())),
             &self.process_policy(),
@@ -796,6 +841,8 @@ impl Statistics {
             None,
             None,
             metadata,
+            #[cfg(target_os = "android")]
+            self.minclash_app_counter(metadata),
             false,
             || route,
             &self.process_policy(),
@@ -910,6 +957,22 @@ impl Statistics {
     /// excluded, so this can return zero while headless TCP flows are live.
     pub fn active_connection_count(&self) -> usize {
         self.connections.len()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn minclash_outlets(&self, uid: u32) -> BTreeMap<String, String> {
+        let mut outlets = BTreeMap::<String, String>::new();
+        for entry in self.connections.iter() {
+            let conn = entry.value();
+            if conn.metadata.uid != Some(uid) { continue; }
+            let Some(node) = conn.chains.first() else { continue };
+            // The core emits fixed-width UTC RFC3339 timestamps at second precision.
+            let start = conn.start.as_str();
+            if outlets.get(node.as_ref()).is_none_or(|prev| prev.as_str() < start) {
+                outlets.insert(node.to_string(), start.to_owned());
+            }
+        }
+        outlets
     }
 
     pub fn active_connections(&self) -> Vec<ConnectionInfo> {
@@ -1133,6 +1196,8 @@ mod ledger_tests {
             close_notify: tokio::sync::Notify::new(),
             notes: None,
             proxy: None,
+            #[cfg(target_os = "android")]
+            minclash_app: None,
             ledger: Some(tag),
         })
     }
