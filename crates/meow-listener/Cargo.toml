@@ -90,7 +90,6 @@ smol_str = { workspace = true }
 tun-rs = { workspace = true, optional = true }
 lwip = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
-route_manager = { workspace = true, optional = true }
 meow-dns = { workspace = true, optional = true }
 ipnet = { workspace = true, optional = true }
 # listener-wireguard: vendored boringtun noise (responder side) + the
@@ -137,6 +136,9 @@ smol_str = { workspace = true }
 meow-proxy = { workspace = true, features = ["wireguard"] }
 x25519-dalek = { workspace = true }
 base64 = { workspace = true }
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+route_manager = { workspace = true, optional = true }
 
 # listener-tun: the Wintun adapter's addresses are assigned through IP
 # Helper (`tun/windows_device.rs`) so they come up Preferred, not tentative.

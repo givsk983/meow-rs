@@ -23,6 +23,8 @@ pub mod proxy_parser;
 pub mod proxy_provider;
 pub mod proxy_provider_refresh;
 pub mod raw;
+#[cfg(target_os = "android")]
+mod module_trial;
 pub mod rule_parser;
 pub mod rule_provider;
 pub mod rule_provider_refresh;
@@ -1660,6 +1662,14 @@ pub fn parse_raw_yaml(content: &str) -> Result<raw::RawConfig, anyhow::Error> {
         },
     )
     .map_err(|e| anyhow::anyhow!("cannot spawn YAML parse thread: {e}"))??;
+    #[cfg(target_os = "android")]
+    let raw = if module_trial::enabled() {
+        let mut candidate = raw;
+        module_trial::prepare(&mut candidate)?;
+        candidate
+    } else {
+        raw
+    };
     // Alias-conflict warnings are scoped to the document admission — this
     // parse — not to the rebuild passes it later fans out to (issue #974).
     validation::warn_store_fake_ip_alias(&raw);
@@ -7280,7 +7290,7 @@ pub fn resolve_outbound_tcp_keepalive(
             Some(secs) => Ok(secs),
         }
     };
-    Ok(meow_common::OutboundTcpKeepalive {
+    let keepalive = meow_common::OutboundTcpKeepalive {
         enabled: !raw.disable_keep_alive.unwrap_or(false),
         idle: std::time::Duration::from_secs(bound("keep-alive-idle", raw.keep_alive_idle)?),
         interval: std::time::Duration::from_secs(bound(
@@ -7288,7 +7298,12 @@ pub fn resolve_outbound_tcp_keepalive(
             raw.keep_alive_interval,
         )?),
         probes: meow_common::tcp_opts::OUTBOUND_KEEPALIVE_PROBES,
-    })
+    };
+    #[cfg(target_os = "android")]
+    if module_trial::enabled() {
+        return Ok(module_trial::outbound_tcp_keepalive(keepalive));
+    }
+    Ok(keepalive)
 }
 
 /// `lan-allowed-ips`/`lan-disallowed-ips` nested under a `listeners:`

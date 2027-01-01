@@ -539,6 +539,12 @@ fn run_application_inner(
         args.config.clone()
     };
 
+    #[cfg(target_os = "android")]
+    {
+        meow_common::minclash_instance::init()?;
+        meow_common::minclash_protection::init()?;
+    }
+
     if args.test {
         // Validate config only — spin up a minimal runtime for the async load.
         // Offline: a config *test* checks structure, so it must not block on a
@@ -592,6 +598,11 @@ fn run_application_inner(
         } else {
             meow_config::load_raw_config(&config_path).await?
         };
+
+        #[cfg(all(target_os = "android", feature = "listener-tun"))]
+        if raw.tun.as_ref().is_some_and(|tun| tun.enable) || std::env::var_os("MINCLASH_DNS_DIR").is_some() {
+            meow_listener::tun::install_android_root_socket_protector()?;
+        }
 
         // `log-level:` is the deployment's stated level — apply it to the
         // reloadable filter before build_config so parse/provider warnings
@@ -878,6 +889,8 @@ fn tun_feature_gate(enable: bool) -> Option<&'static str> {
 }
 
 fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let _ = args;
     match cmd {
         #[cfg(target_os = "linux")]
         Command::ArpReply {
@@ -886,6 +899,7 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             target_mac,
             target_ip,
         } => meow_app::arp::send(interface, *sender, target_mac, *target_ip),
+        #[cfg(not(target_os = "android"))]
         Command::Install { config } => {
             if args.config_string.is_some() {
                 anyhow::bail!(
@@ -901,8 +915,13 @@ fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             source,
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
+        #[cfg(not(target_os = "android"))]
         Command::Uninstall => uninstall_service(),
+        #[cfg(not(target_os = "android"))]
         Command::Status => service_status(),
+        #[cfg(target_os = "android")]
+        Command::Install { .. } | Command::Uninstall | Command::Status =>
+            anyhow::bail!("service management is unsupported on Android"),
         #[cfg(target_os = "windows")]
         Command::RunService => windows_service::dispatch(),
     }
