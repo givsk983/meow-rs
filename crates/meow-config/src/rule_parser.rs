@@ -161,7 +161,7 @@ impl DomainPayloadDefect {
 
 #[cfg(test)]
 pub(crate) fn domain_payload_defect(rule: &dyn Rule) -> Option<DomainPayloadDefect> {
-    domain_payload_defect_inner(rule, false)
+    domain_payload_defect_inner(rule, false, false)
 }
 
 pub(crate) fn domain_payload_defect_for_policy(
@@ -170,13 +170,17 @@ pub(crate) fn domain_payload_defect_for_policy(
     dead_strict: bool,
 ) -> Option<DomainPayloadDefect> {
     // Under omitted `strict`, surface an `EmptyPayload` leg ahead of an earlier warn-only `Dead` leg.
-    domain_payload_defect_inner(rule, rule_strict && !dead_strict)
+    domain_payload_defect_inner(rule, rule_strict && !dead_strict, false)
 }
 
-fn first_leg_defect(legs: &[Box<dyn Rule>], prioritize_empty: bool) -> Option<DomainPayloadDefect> {
+fn first_leg_defect(
+    legs: &[Box<dyn Rule>],
+    prioritize_empty: bool,
+    negated: bool,
+) -> Option<DomainPayloadDefect> {
     let mut first_dead = None;
     for leg in legs {
-        match domain_payload_defect_inner(leg.as_ref(), prioritize_empty) {
+        match domain_payload_defect_inner(leg.as_ref(), prioritize_empty, negated) {
             Some(defect @ DomainPayloadDefect::EmptyPayload(_)) => return Some(defect),
             Some(defect @ DomainPayloadDefect::Dead(_)) => {
                 if prioritize_empty {
@@ -193,25 +197,28 @@ fn first_leg_defect(legs: &[Box<dyn Rule>], prioritize_empty: bool) -> Option<Do
     first_dead
 }
 
+// MinClash: a dead payload under any NOT makes that leg match every flow, so it
+// is rejected with the empty payloads instead of only warning.
 fn domain_payload_defect_inner(
     rule: &dyn Rule,
     prioritize_empty: bool,
+    negated: bool,
 ) -> Option<DomainPayloadDefect> {
     use meow_rules::logic::{AndRule, NotRule, OrRule};
     if let Some(any) = rule.as_any() {
         if let Some(and) = any.downcast_ref::<AndRule>() {
-            return first_leg_defect(and.sub_rules(), prioritize_empty);
+            return first_leg_defect(and.sub_rules(), prioritize_empty, negated);
         }
         if let Some(or) = any.downcast_ref::<OrRule>() {
-            return first_leg_defect(or.sub_rules(), prioritize_empty);
+            return first_leg_defect(or.sub_rules(), prioritize_empty, negated);
         }
         if let Some(not) = any.downcast_ref::<NotRule>() {
-            return domain_payload_defect_inner(not.inner(), prioritize_empty);
+            return domain_payload_defect_inner(not.inner(), prioritize_empty, true);
         }
         if let Some(sub) = any.downcast_ref::<meow_rules::sub_rule::SubRuleRule>() {
             return sub
                 .cond()
-                .and_then(|cond| domain_payload_defect_inner(cond, prioritize_empty));
+                .and_then(|cond| domain_payload_defect_inner(cond, prioritize_empty, negated));
         }
     }
     let rule_type = rule.rule_type();
@@ -251,6 +258,11 @@ fn domain_payload_defect_inner(
         RuleType::DomainKeyword => meow_rules::domain_keyword_payload_is_dead(rule.payload()),
         _ => false,
     };
+    if dead && negated {
+        return Some(DomainPayloadDefect::EmptyPayload(
+            "a negated dead domain payload — the NOT matches every flow",
+        ));
+    }
     dead.then_some(DomainPayloadDefect::Dead(
         "a dead domain payload — it can never match a normalized host",
     ))
@@ -592,6 +604,41 @@ mod tests {
                 parse_rules(&raw, &ctx, true).is_err(),
                 "{line}: strict mode must reject the nested defect"
             );
+        }
+    }
+
+    #[test]
+    fn minclash_omitted_strict_rejects_negated_dead_domains() {
+        use crate::test_support::WarnCapture;
+        let ctx = ParserContext::default();
+        let providers = HashMap::new();
+        let sub_rules: SubRuleBlocks = HashMap::from([("blk".to_string(), Arc::new(Vec::new()))]);
+        let omitted = |line: &str| {
+            parse_rules_full_with_lenient_items(
+                &[line.to_string()], &providers, &ctx, &sub_rules, true, false, None,
+            )
+        };
+        for line in [
+            "DOMAIN-SUFFIX,smartdns链接全球.com,DIRECT",
+            "DOMAIN,x.com.,REJECT",
+            "AND,((DOMAIN,a..b),(DST-PORT,443)),REJECT",
+            "OR,((DOMAIN-SUFFIX,smartdns链接全球.com),(DST-PORT,443)),REJECT",
+            "SUB-RULE,(DOMAIN,a..b),blk",
+        ] {
+            let cap = WarnCapture::start();
+            let rules = omitted(line).unwrap_or_else(|e| panic!("positive dead domain {line}: {e}"));
+            assert_eq!(rules.len(), 1, "{line}");
+            assert!(cap.take().contains("dead domain payload"), "{line}");
+        }
+        for line in [
+            "NOT,((DOMAIN,smartdns链接全球.com)),REJECT",
+            "NOT,((NOT,((DOMAIN,a..b)))),REJECT",
+            "AND,((DOMAIN,a..b),(NOT,((DOMAIN,c..d)))),REJECT",
+            "OR,((DOMAIN,a..b),(NOT,((DOMAIN,c..d)))),REJECT",
+            "SUB-RULE,(!(DOMAIN,a..b)),blk",
+        ] {
+            let err = omitted(line).err().unwrap_or_else(|| panic!("must reject {line}"));
+            assert!(err.to_string().contains("dead domain payload"), "{line}: {err}");
         }
     }
 
