@@ -556,182 +556,190 @@ impl TunListener {
             path.to_string_lossy().into_owned()
         };
 
-        // Try up to 5 device names and IPs in case the previous instance
-        // left a stale adapter that hasn't been cleaned up yet (common on
-        // Windows after an unclean shutdown).  After the first retry fails,
-        // we also rotate the TUN addresses (IPv4 and IPv6 alike) to work
-        // around address conflicts.
-        //
-        // Each attempt runs on a blocking thread; the outer caller's
-        // TUN_STARTUP_TIMEOUT guards the overall time spent here.
-        const MAX_TUN_RETRIES: u32 = 5;
-        const TUN_CREATE_RETRY_DELAY: Duration = Duration::from_millis(500);
-        let base_addr = cfg.inet4_address.addr();
-        let prefix = cfg.inet4_address.prefix_len();
         let fake_ip_gateway = match geometry.v4_gateway {
             Some(std::net::IpAddr::V4(gateway)) => Some(gateway),
             _ => None,
         };
-        let mut device: Option<tun_rs::AsyncDevice> = None;
-        let mut dev_name = String::new();
-        let mut used_addr = base_addr;
-        // The IPv6 address the device actually carries: attempt >= 2
-        // rotates it inside the configured subnet, so the startup log
-        // records the rotated value, not just the configured one.
-        let mut used_addr6 = cfg.inet6_address.map(|net| net.addr());
-        let mut last_err: Option<String>;
-        let mut if_index: Option<u32> = None;
+        #[cfg(target_os = "android")]
+        let (device, dev_name, used_addr, used_addr6, if_index) = android_root::open(cfg)?;
+        #[cfg(not(target_os = "android"))]
+        let (device, dev_name, used_addr, used_addr6, if_index) = {
+            // Try up to 5 device names and IPs in case the previous instance
+            // left a stale adapter that hasn't been cleaned up yet (common on
+            // Windows after an unclean shutdown).  After the first retry fails,
+            // we also rotate the TUN addresses (IPv4 and IPv6 alike) to work
+            // around address conflicts.
+            //
+            // Each attempt runs on a blocking thread; the outer caller's
+            // TUN_STARTUP_TIMEOUT guards the overall time spent here.
+            const MAX_TUN_RETRIES: u32 = 5;
+            const TUN_CREATE_RETRY_DELAY: Duration = Duration::from_millis(500);
+            let base_addr = cfg.inet4_address.addr();
+            let prefix = cfg.inet4_address.prefix_len();
+            let mut device: Option<tun_rs::AsyncDevice> = None;
+            let mut dev_name = String::new();
+            let mut used_addr = base_addr;
+            // The IPv6 address the device actually carries: attempt >= 2
+            // rotates it inside the configured subnet, so the startup log
+            // records the rotated value, not just the configured one.
+            let mut used_addr6 = cfg.inet6_address.map(|net| net.addr());
+            let mut last_err: Option<String>;
+            let mut if_index: Option<u32> = None;
 
-        for attempt in 0..MAX_TUN_RETRIES {
-            let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
+            for attempt in 0..MAX_TUN_RETRIES {
+                let name = device_name_for_attempt(cfg.device.as_deref(), attempt);
 
-            // Rotate the addresses after the first retry fails
-            // (attempt >= 2), so a conflict with an address another
-            // adapter still holds is worked around (`rotate_v4`); the
-            // IPv6 one steps within the configured subnet.
-            let addr = rotate_v4(base_addr, attempt, fake_ip_gateway);
-            let ip_display = format!("{addr}/{prefix}");
+                // Rotate the addresses after the first retry fails
+                // (attempt >= 2), so a conflict with an address another
+                // adapter still holds is worked around (`rotate_v4`); the
+                // IPv6 one steps within the configured subnet.
+                let addr = rotate_v4(base_addr, attempt, fake_ip_gateway);
+                let ip_display = format!("{addr}/{prefix}");
 
-            // Copy the values we need inside `spawn_blocking` so we don't
-            // borrow `cfg` across the closure boundary.
-            let mtu = cfg.mtu;
-            let inet6 = cfg.inet6_address.map(|net| rotate_v6(net, attempt));
-            let name_for_closure = name.clone();
-            #[cfg(target_os = "windows")]
-            let wintun_file = wintun_file.clone();
+                // Copy the values we need inside `spawn_blocking` so we don't
+                // borrow `cfg` across the closure boundary.
+                let mtu = cfg.mtu;
+                let inet6 = cfg.inet6_address.map(|net| rotate_v6(net, attempt));
+                let name_for_closure = name.clone();
+                #[cfg(target_os = "windows")]
+                let wintun_file = wintun_file.clone();
 
-            let display_name = name.as_deref().unwrap_or("<platform default>");
-            info!(
-                "creating TUN device '{}' with {} (attempt {}/{})...",
-                display_name,
-                ip_display,
-                attempt + 1,
-                MAX_TUN_RETRIES,
-            );
+                let display_name = name.as_deref().unwrap_or("<platform default>");
+                info!(
+                    "creating TUN device '{}' with {} (attempt {}/{})...",
+                    display_name,
+                    ip_display,
+                    attempt + 1,
+                    MAX_TUN_RETRIES,
+                );
 
-            // Only Linux opens the device with offload (the system
-            // stack's virtio framing): elsewhere `stack: system` falls
-            // back to lwIP, so the flag must not turn a plain
-            // device-create failure into a bogus "offload unavailable"
-            // warn-and-retry.
-            let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
-            match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32)> {
-                let make = |offload: bool| {
-                let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
-                // The system stack takes TSO/GRO aggregates: one NAT
-                // rewrite and one write per up-to-64 KiB segment.
-                #[cfg(target_os = "linux")]
-                if offload {
-                    builder = builder.offload(true);
-                }
-                #[cfg(not(target_os = "linux"))]
-                let _ = offload;
-                // On Windows the listener assigns the addresses itself
-                // once the adapter exists: the ones the builder sets
-                // would start out tentative.
-                #[cfg(not(target_os = "windows"))]
-                {
-                    builder = builder.ipv4(addr, prefix, None);
-                    if let Some(v6) = inet6 {
-                        builder = builder.ipv6(v6.addr(), v6.prefix_len());
+                // Only Linux opens the device with offload (the system
+                // stack's virtio framing): elsewhere `stack: system` falls
+                // back to lwIP, so the flag must not turn a plain
+                // device-create failure into a bogus "offload unavailable"
+                // warn-and-retry.
+                let offload = cfg!(target_os = "linux") && cfg.stack == TunStack::System;
+                match tokio::task::spawn_blocking(move || -> io::Result<(tun_rs::AsyncDevice, u32)> {
+                    let make = |offload: bool| {
+                    let mut builder = tun_rs::DeviceBuilder::new().mtu(mtu);
+                    // The system stack takes TSO/GRO aggregates: one NAT
+                    // rewrite and one write per up-to-64 KiB segment.
+                    #[cfg(target_os = "linux")]
+                    if offload {
+                        builder = builder.offload(true);
                     }
-                }
-                if let Some(n) = &name_for_closure {
-                    builder = builder.name(n);
-                }
-                // Pin the Wintun DLL we resolved above so tun-rs does not
-                // walk the process DLL search path. The clone keeps
-                // `make` callable a second time — moving the String out
-                // would make it FnOnce and the no-offload fallback below
-                // would not compile.
-                #[cfg(target_os = "windows")]
-                {
-                    builder = builder.wintun_file(wintun_file.clone()).wintun_log(true);
-                }
-                // tun-rs opens a same-named, non-orphaned adapter instead
-                // of creating one (an orphaned one it replaces), and
-                // Wintun does not delete a merely-opened adapter when it
-                // is closed: this run then replaces that adapter's
-                // addresses. Warn so the reuse is visible.
-                #[cfg(target_os = "windows")]
-                if let Some(n) = &name_for_closure {
-                    match windows_device::adapter_exists(n) {
-                        Ok(true) => warn!(
-                            "adapter '{n}' already exists; opening it and replacing the addresses it carries"
-                        ),
-                        Ok(false) => {}
-                        Err(e) => {
-                            warn!("could not check whether adapter '{n}' already exists: {e}");
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = offload;
+                    // On Windows the listener assigns the addresses itself
+                    // once the adapter exists: the ones the builder sets
+                    // would start out tentative.
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        builder = builder.ipv4(addr, prefix, None);
+                        if let Some(v6) = inet6 {
+                            builder = builder.ipv6(v6.addr(), v6.prefix_len());
                         }
                     }
-                }
-                builder
-                };
-                // A kernel without TSO on TUN keeps the plain framing.
-                let device = match make(offload).build_async() {
-                    Err(e) if offload => {
-                        warn!("tun: offload unavailable ({e}); the system stack runs without TSO/GRO");
-                        make(false).build_async()?
+                    if let Some(n) = &name_for_closure {
+                        builder = builder.name(n);
                     }
-                    r => r?,
-                };
-                // One read of the index serves both the address setup
-                // and the caller.
-                let if_index = device.if_index()?;
-                // On failure the adapter drops here and the attempt retries.
-                #[cfg(target_os = "windows")]
-                windows_device::configure_addresses(
-                    if_index,
-                    Ipv4Net::new_assert(addr, prefix),
-                    inet6,
-                )?;
-                Ok((device, if_index))
-            })
-            .await
-            {
-                Ok(Ok((d, idx))) => {
-                    dev_name = d
-                        .name()
-                        .unwrap_or_else(|_| name.clone().unwrap_or_default());
-                    used_addr = addr;
-                    used_addr6 = inet6.map(|net| net.addr());
-                    device = Some(d);
-                    if_index = Some(idx);
-                    break;
+                    // Pin the Wintun DLL we resolved above so tun-rs does not
+                    // walk the process DLL search path. The clone keeps
+                    // `make` callable a second time — moving the String out
+                    // would make it FnOnce and the no-offload fallback below
+                    // would not compile.
+                    #[cfg(target_os = "windows")]
+                    {
+                        builder = builder.wintun_file(wintun_file.clone()).wintun_log(true);
+                    }
+                    // tun-rs opens a same-named, non-orphaned adapter instead
+                    // of creating one (an orphaned one it replaces), and
+                    // Wintun does not delete a merely-opened adapter when it
+                    // is closed: this run then replaces that adapter's
+                    // addresses. Warn so the reuse is visible.
+                    #[cfg(target_os = "windows")]
+                    if let Some(n) = &name_for_closure {
+                        match windows_device::adapter_exists(n) {
+                            Ok(true) => warn!(
+                                "adapter '{n}' already exists; opening it and replacing the addresses it carries"
+                            ),
+                            Ok(false) => {}
+                            Err(e) => {
+                                warn!("could not check whether adapter '{n}' already exists: {e}");
+                            }
+                        }
+                    }
+                    builder
+                    };
+                    // A kernel without TSO on TUN keeps the plain framing.
+                    let device = match make(offload).build_async() {
+                        Err(e) if offload => {
+                            warn!("tun: offload unavailable ({e}); the system stack runs without TSO/GRO");
+                            make(false).build_async()?
+                        }
+                        r => r?,
+                    };
+                    // One read of the index serves both the address setup
+                    // and the caller.
+                    let if_index = device.if_index()?;
+                    // On failure the adapter drops here and the attempt retries.
+                    #[cfg(target_os = "windows")]
+                    windows_device::configure_addresses(
+                        if_index,
+                        Ipv4Net::new_assert(addr, prefix),
+                        inet6,
+                    )?;
+                    Ok((device, if_index))
+                })
+                .await
+                {
+                    Ok(Ok((d, idx))) => {
+                        dev_name = d
+                            .name()
+                            .unwrap_or_else(|_| name.clone().unwrap_or_default());
+                        used_addr = addr;
+                        used_addr6 = inet6.map(|net| net.addr());
+                        device = Some(d);
+                        if_index = Some(idx);
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        warn!("failed to create or configure TUN device '{display_name}': {e}");
+                        last_err = Some(e.to_string());
+                    }
+                    Err(join_err) => {
+                        warn!(
+                            "spawn_blocking for TUN device '{}' panicked: {join_err}",
+                            display_name
+                        );
+                        last_err = Some(join_err.to_string());
+                    }
                 }
-                Ok(Err(e)) => {
-                    warn!("failed to create or configure TUN device '{display_name}': {e}");
-                    last_err = Some(e.to_string());
+
+                if attempt + 1 >= MAX_TUN_RETRIES {
+                    let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
+                    return Err(Box::new(io::Error::other(format!(
+                        "failed to set up TUN device after {MAX_TUN_RETRIES} attempts{detail}"
+                    ))));
                 }
-                Err(join_err) => {
-                    warn!(
-                        "spawn_blocking for TUN device '{}' panicked: {join_err}",
-                        display_name
-                    );
-                    last_err = Some(join_err.to_string());
-                }
+
+                // The point of retrying is to outlast an asynchronously
+                // closing stale adapter (common on Windows after an unclean
+                // shutdown) — back-to-back attempts would race ahead of the
+                // cleanup they exist to wait for. Bounded by TUN_STARTUP_TIMEOUT
+                // (issue #641).
+                tokio::time::sleep(TUN_CREATE_RETRY_DELAY).await;
             }
+            // SAFETY: the loop either breaks with `device = Some(...)` and
+            // `dev_name` set, or returns `Err` above.
+            let device = device.unwrap();
+            // SAFETY: set on the same break that sets `device`.
+            let if_index = if_index.unwrap();
 
-            if attempt + 1 >= MAX_TUN_RETRIES {
-                let detail = last_err.map(|e| format!(": {e}")).unwrap_or_default();
-                return Err(Box::new(io::Error::other(format!(
-                    "failed to set up TUN device after {MAX_TUN_RETRIES} attempts{detail}"
-                ))));
-            }
+            (device, dev_name, used_addr, used_addr6, if_index)
+        };
 
-            // The point of retrying is to outlast an asynchronously
-            // closing stale adapter (common on Windows after an unclean
-            // shutdown) — back-to-back attempts would race ahead of the
-            // cleanup they exist to wait for. Bounded by TUN_STARTUP_TIMEOUT
-            // (issue #641).
-            tokio::time::sleep(TUN_CREATE_RETRY_DELAY).await;
-        }
-        // SAFETY: the loop either breaks with `device = Some(...)` and
-        // `dev_name` set, or returns `Err` above.
-        let device = device.unwrap();
-        // SAFETY: set on the same break that sets `device`.
-        let if_index = if_index.unwrap();
-
+        let prefix = cfg.inet4_address.prefix_len();
         let tun_create_ms = t0.elapsed().as_secs_f64() * 1000.0;
         info!("TUN device '{dev_name}' created in {tun_create_ms:.0}ms");
 
@@ -1571,6 +1579,7 @@ fn global_route_nets_for(ipv6: bool, zero_key_shadows_default: bool) -> Vec<ipne
 /// unchanged (suffix rotation would produce an invalid `utunN-1`). Elsewhere
 /// default to "meow-tun" and rotate a numeric suffix to sidestep stale
 /// adapters from unclean shutdowns (common with wintun).
+#[cfg(any(not(target_os = "android"), test))]
 fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<String> {
     if cfg!(target_os = "macos") {
         configured.map(str::to_string)
@@ -1591,6 +1600,7 @@ fn device_name_for_attempt(configured: Option<&str>, attempt: u32) -> Option<Str
 /// gateway) moves to the block's other host: the next /30 holds fake IPs
 /// the pool hands out, and a device owning one would make it local.
 /// Elsewhere each /30 subnet spans 4 addresses, so it steps to the next.
+#[cfg(any(not(target_os = "android"), test))]
 fn rotate_v4(base: Ipv4Addr, attempt: u32, fake_ip_gateway: Option<Ipv4Addr>) -> Ipv4Addr {
     if attempt < 2 {
         return base;
@@ -1613,6 +1623,7 @@ fn rotate_v4(base: Ipv4Addr, attempt: u32, fake_ip_gateway: Option<Ipv4Addr>) ->
 /// IPv4 rotation above does. An all-zero interface identifier is skipped
 /// (RFC 7136 reserves it for the subnet-router anycast on a /64); a
 /// subnet with fewer than two host bits has nothing to rotate.
+#[cfg(any(not(target_os = "android"), test))]
 fn rotate_v6(net: Ipv6Net, attempt: u32) -> Ipv6Net {
     if attempt < 2 {
         return net;

@@ -1062,6 +1062,8 @@ where
     Err("response headers too large".into())
 }
 
+tokio::task_local! { pub static MINCLASH_HEAD: bool; }
+
 async fn send_get_and_check<S>(
     mut stream: S,
     parsed: &ParsedUrl,
@@ -1070,7 +1072,8 @@ async fn send_get_and_check<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    send_request(&mut stream, parsed, "GET", "close").await?;
+    let method = if MINCLASH_HEAD.try_with(|head| *head).unwrap_or(false) { "HEAD" } else { "GET" };
+    send_request(&mut stream, parsed, method, "close").await?;
     check_status(read_status_line(&mut stream).await?, ranges)
 }
 
