@@ -97,6 +97,12 @@ impl<T: ProxyConn + ?Sized> ProxyConn for Box<T> {
 #[async_trait::async_trait]
 pub trait ProxyPacketConn: Send + Sync {
     #[cfg(target_os = "android")]
+    fn minclash_try_write(&self, buf: &[u8], addr: &SocketAddr) -> Option<Result<usize>> {
+        let _ = (buf, addr);
+        None
+    }
+
+    #[cfg(target_os = "android")]
     fn minclash_raw_udp(&self) -> bool { false }
 
     /// Per-packet conns return the real wire source; bound conns may

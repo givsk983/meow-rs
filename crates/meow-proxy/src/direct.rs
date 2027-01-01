@@ -317,6 +317,18 @@ struct DirectPacketConn {
 #[async_trait]
 impl ProxyPacketConn for DirectPacketConn {
     #[cfg(target_os = "android")]
+    fn minclash_try_write(&self, buf: &[u8], addr: &SocketAddr) -> Option<meow_common::Result<usize>> {
+        let result = match self.bound {
+            Some(_) => self.socket.try_send(buf),
+            None => self.socket.try_send_to(buf, meow_common::canonical_socket_addr(*addr)),
+        };
+        match result {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => None,
+            other => Some(other.map_err(MeowError::Io)),
+        }
+    }
+
+    #[cfg(target_os = "android")]
     fn minclash_raw_udp(&self) -> bool { true }
 
     async fn read_packet(&self, buf: &mut [u8]) -> Result<(usize, SocketAddr)> {
