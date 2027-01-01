@@ -1,6 +1,8 @@
 use super::*;
 
 pub(super) fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
+    #[cfg(target_os = "android")]
+    let _ = args;
     match cmd {
         #[cfg(feature = "surge-module-core")]
         Command::MitmCa { generate } => {
@@ -33,6 +35,7 @@ pub(super) fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             target_mac,
             target_ip,
         } => meow_app::arp::send(interface, *sender, target_mac, *target_ip),
+        #[cfg(not(target_os = "android"))]
         Command::Install { config } => {
             if args.config_string.is_some() {
                 anyhow::bail!(
@@ -48,8 +51,13 @@ pub(super) fn handle_subcommand(cmd: &Command, args: &Args) -> Result<()> {
             source,
             target,
         } => convert_ruleset(behavior, format, source, target.as_deref()),
+        #[cfg(not(target_os = "android"))]
         Command::Uninstall => uninstall_service(),
+        #[cfg(not(target_os = "android"))]
         Command::Status => service_status(),
+        #[cfg(target_os = "android")]
+        Command::Install { .. } | Command::Uninstall | Command::Status =>
+            anyhow::bail!("service management is unsupported on Android"),
         #[cfg(target_os = "windows")]
         Command::RunService => windows_service::dispatch(),
     }

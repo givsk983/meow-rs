@@ -680,6 +680,12 @@ fn run_application_inner(
 
     let config_path = args.config_path();
 
+    #[cfg(target_os = "android")]
+    {
+        meow_common::minclash_instance::init()?;
+        meow_common::minclash_protection::init()?;
+    }
+
     if args.test {
         // Offline mode avoids blocking `meow -t` on unreachable subscription fetches.
         meow_config::set_offline_validate(true);
@@ -731,6 +737,11 @@ fn run_application_inner(
             let (raw, sha256) = meow_config::load_raw_config_with_hash(&config_path).await?;
             (raw, Some(sha256))
         };
+
+        #[cfg(all(target_os = "android", feature = "listener-tun"))]
+        if raw.tun.as_ref().is_some_and(|tun| tun.enable) || std::env::var_os("MINCLASH_DNS_DIR").is_some() {
+            meow_listener::tun::install_android_root_socket_protector()?;
+        }
 
         // Apply config log-level before build_config unless RUST_LOG overrides; validate so invalid strings don't become EnvFilter directives.
         if std::env::var_os("RUST_LOG").is_none() {
