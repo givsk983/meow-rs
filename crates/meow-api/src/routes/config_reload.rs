@@ -784,6 +784,18 @@ pub(super) async fn put_configs(
             })
             .await
         }
+        // MinClash App: raw YAML payload (no base64), capped at 2 MiB.
+        (_, Some(payload)) if minclash_module_trial() => {
+            tokio::task::spawn_blocking(move || {
+                if payload.len() > 2 * 1024 * 1024 {
+                    return Err("MinClash profile exceeds 2 MiB".to_string());
+                }
+                let raw = meow_config::parse_raw_yaml(&payload)
+                    .map_err(|e| format!("config parse error: {e}"))?;
+                Ok((raw, None))
+            })
+            .await
+        }
         (_, Some(b64)) => {
             tokio::task::spawn_blocking(move || {
                 use base64::engine::general_purpose::STANDARD;

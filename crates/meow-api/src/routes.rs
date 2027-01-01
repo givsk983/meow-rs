@@ -694,6 +694,10 @@ fn is_json_media_type(t: &str) -> bool {
                 .is_some_and(|tail| tail.eq_ignore_ascii_case("+json")))
 }
 
+fn minclash_module_trial() -> bool {
+    cfg!(target_os = "android") && std::env::var("MINCLASH_MODULE_TRIAL").as_deref() == Ok("1")
+}
+
 async fn get_scripts(State(state): State<Arc<AppState>>) -> Json<Vec<serde_json::Value>> {
     Json(
         state
@@ -719,6 +723,13 @@ async fn get_script_logs(State(state): State<Arc<AppState>>) -> Json<Vec<serde_j
 }
 
 pub fn create_router(state: Arc<AppState>) -> Router {
+    let configs = get(get_configs).put(put_configs).patch(update_configs);
+    let configs = if minclash_module_trial() {
+        // The App sends up to 2 MiB of YAML, with JSON escapes of up to six bytes each.
+        configs.layer(axum::extract::DefaultBodyLimit::max(6 * 2 * 1024 * 1024 + 32))
+    } else {
+        configs
+    };
     // WS routes — accept header or ?token= query param for browser dashboard compat.
     // REST API routes gated behind the Bearer middleware (header-only).
     let api = Router::new()
@@ -757,10 +768,7 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/connections", delete(close_all_connections))
         // Registered in upstream's handler order so the 405 `Allow` lines
         // come out identical (issue #974).
-        .route(
-            "/configs",
-            get(get_configs).put(put_configs).patch(update_configs),
-        )
+        .route("/configs", configs)
         .route("/scripts", get(get_scripts))
         .route("/scripts/logs", get(get_script_logs))
         .route("/metrics", get(get_metrics))
@@ -773,6 +781,8 @@ pub fn create_router(state: Arc<AppState>) -> Router {
             get(crate::traffic_ledger::get_ledger).delete(crate::traffic_ledger::clear_ledger),
         )
         .route("/statistics", get(get_statistics))
+        .route("/minclash/statistics", get(minclash_api::minclash_statistics))
+        .route("/minclash/overview", get(minclash_api::overview))
         .route("/logs", get(get_logs).on(MethodFilter::CONNECT, get_logs))
         .route(
             "/logbook",
@@ -3148,6 +3158,15 @@ pub fn commit_proxy_providers(
 /// otherwise the resolver keeps dialing through adapters the new route
 /// table no longer owns (issue #514 review).
 fn dns_uses_runtime_refs(raw: &RawConfig) -> bool {
+    #[cfg(target_os = "android")]
+    {
+        let policy = meow_common::minclash_protection::policy();
+        // The typed DoH bindings are absent from the raw YAML. Rebind them
+        // and validate the protected app targets against each new route table.
+        if policy.strict_dns.is_some() || !policy.apps.is_empty() {
+            return true;
+        }
+    }
     dns_uses_proxy_refs(raw) || meow_config::dns_parser::dns_needs_rule_providers(raw)
 }
 
@@ -3660,6 +3679,8 @@ async fn rebuild_from_raw_runtime_async(
 
 #[path = "android_reload.rs"]
 mod android_reload;
+#[path = "minclash_api.rs"]
+mod minclash_api;
 mod config_reload;
 mod delay;
 mod observability;
